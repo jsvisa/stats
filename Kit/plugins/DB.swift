@@ -238,7 +238,7 @@ public class DB {
     
     public func flush() {
         self.historyQueue.sync {
-            self.persistHistory()
+            self.persistHistory(completedOnly: false)
         }
     }
     
@@ -293,12 +293,14 @@ public class DB {
         return nil
     }
     
-    private func persistHistory() {
+    // The current minute stays in memory until it is complete, so each bucket is written once.
+    private func persistHistory(completedOnly: Bool = true) {
         self.cleanupHistory()
         var values: [String: [HistoryBucket]] = [:]
+        let current = self.historyMinute(Date())
         
         for (key, list) in self.historyBuckets {
-            for (timestamp, value) in list {
+            for (timestamp, value) in list where !completedOnly || timestamp < current {
                 guard let stored = self.load(key: key, from: timestamp, to: timestamp.addingTimeInterval(60)),
                       stored.keys.allSatisfy({ $0 == timestamp }) else { continue }
                 var bucket = value
