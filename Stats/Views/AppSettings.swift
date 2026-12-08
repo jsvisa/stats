@@ -382,6 +382,7 @@ class ApplicationSettings: NSStackView {
     @objc private func toggleHistoryRetention(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String, let value = Int(key) else { return }
         Store.shared.set(key: DB.historyRetentionKey, value: value)
+        DB.shared.historyRetentionChanged()
     }
     
     @objc private func toggleDock(_ sender: NSButton) {

@@ -584,3 +584,12 @@
 "Login to System Stats to see your devices" = "Συνδεθείτε στο System Stats για να δείτε τις συσκευές σας"; // qwen3.8:27b
 "Monitor HTTP, ICMP and custom endpoints" = "Παρακολούθηση HTTP, ICMP και προσαρμοσμένων τελείων"; // qwen3.8:27b
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "Παρακολουθείτε και ελέγχετε τα Mac σας από οπουδήποτε. Συνδεθείτε στον λογαριασμό σας System Stats για να δείτε όλες τις συσκευές και τους ξενιστές σας σε ένα σημείο."; // qwen3.8:27b
+"History retention" = "History retention";
+"1 day" = "1 day";
+"7 days" = "7 days";
+"30 days" = "30 days";
+"90 days" = "90 days";
+"Live" = "Live";
+"hour" = "hour";
+"hours" = "hours";
+"min" = "min";

@@ -97,7 +97,7 @@ public class DB {
     private let historyQueue = DispatchQueue(label: "eu.exelban.db.history")
     // Minute buckets are kept for this period, older history is rolled up into hourly buckets.
     private let historyDetailedPeriod: TimeInterval = 24*60*60
-    private var historyRetention: TimeInterval {
+    public var historyRetention: TimeInterval {
         TimeInterval(max(Store.shared.int(key: DB.historyRetentionKey, defaultValue: DB.historyRetentionDefault), 1)) * 24*60*60
     }
     private var historyTimer: DispatchSourceTimer?
@@ -121,12 +121,12 @@ public class DB {
         set { self.queue.sync { self._values = newValue } }
     }
     
-    init() {
+    init(paths: [URL]? = nil) {
         let fileManager = FileManager.default
         let supportPath = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("Stats")
         let tmpPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Stats")
         
-        for path in [supportPath, tmpPath] {
+        for path in paths ?? [supportPath, tmpPath] {
             try? fileManager.createDirectory(at: path, withIntermediateDirectories: true, attributes: nil)
             if let lldb = LLDB(path.appendingPathComponent("lldb").path) {
                 self.lldb = lldb
@@ -238,7 +238,15 @@ public class DB {
     
     public func flush() {
         self.historyQueue.sync {
-            self.persistHistory(completedOnly: false)
+            self.persistHistory(completedOnly: false, cleanup: false)
+        }
+    }
+    
+    // Applies a changed retention without waiting for the next scheduled cleanup.
+    public func historyRetentionChanged() {
+        self.historyQueue.async {
+            self.lastHistoryCleanup = nil
+            self.cleanupHistory()
         }
     }
     
@@ -293,9 +301,11 @@ public class DB {
         return nil
     }
     
-    // The current minute stays in memory until it is complete, so each bucket is written once.
-    private func persistHistory(completedOnly: Bool = true) {
-        self.cleanupHistory()
+    // The current minute stays in memory until it is complete, so it is not rewritten on every tick.
+    private func persistHistory(completedOnly: Bool = true, cleanup: Bool = true) {
+        if cleanup {
+            self.cleanupHistory()
+        }
         var values: [String: [HistoryBucket]] = [:]
         let current = self.historyMinute(Date())
         
@@ -337,31 +347,25 @@ public class DB {
         if let lastCleanup = self.lastHistoryCleanup, now.timeIntervalSinceReferenceDate >= lastCleanup.timeIntervalSinceReferenceDate, now.timeIntervalSince(lastCleanup) < 15*60 {
             return
         }
-        let rolled = self.rollupHistory(now: now, cutoff: cutoff)
-        if self.prune(before: cutoff) && rolled {
-            self.lastHistoryCleanup = now
+        // A failed step is retried on the next scheduled cleanup instead of every minute.
+        self.lastHistoryCleanup = now
+        let discovered = self.historyKeys == nil
+        if discovered {
+            self.historyKeys = self.storedHistoryKeys()
         }
+        self.rollupHistory(now: now, cutoff: cutoff)
+        self.prune(before: cutoff, all: discovered)
     }
     
     // Moves complete hours older than the detailed period from minute buckets into hourly buckets.
-    private func rollupHistory(now: Date, cutoff: Date) -> Bool {
+    private func rollupHistory(now: Date, cutoff: Date) {
         let boundary = self.historyHour(now.addingTimeInterval(-self.historyDetailedPeriod))
-        guard cutoff < boundary else { return true }
-        if self.historyKeys == nil {
-            self.historyKeys = self.storedHistoryKeys()
-        }
-        var success = true
+        guard cutoff < boundary else { return }
         
         for key in self.historyKeys ?? [] {
-            guard let minutes = self.load(key: key, from: cutoff, to: boundary) else {
-                success = false
-                continue
-            }
-            guard let first = minutes.keys.min(), let last = minutes.keys.max() else { continue }
-            guard var hours = self.load(key: key, from: self.historyHour(first), to: self.historyHour(last).addingTimeInterval(3600), hourly: true) else {
-                success = false
-                continue
-            }
+            guard let minutes = self.load(key: key, from: cutoff, to: boundary),
+                  let first = minutes.keys.min(), let last = minutes.keys.max(),
+                  var hours = self.load(key: key, from: self.historyHour(first), to: self.historyHour(last).addingTimeInterval(3600), hourly: true) else { continue }
             for bucket in minutes.values {
                 let timestamp = self.historyHour(bucket.timestamp)
                 if hours[timestamp] != nil {
@@ -372,21 +376,18 @@ public class DB {
             }
             let prefix = self.historyPrefix(key)
             let removed = minutes.keys.compactMap{ self.historyTimestamp($0).map{ "\(prefix)\($0)" } }
-            if !self.save([key: Array(hours.values)], hourly: true, remove: removed) {
-                success = false
-            }
+            _ = self.save([key: Array(hours.values)], hourly: true, remove: removed)
         }
-        
-        return success
     }
     
     private func storedHistoryKeys() -> Set<String> {
-        let prefix = "history@v2@"
         var keys: Set<String> = []
-        for name in (self.lldb?.keys(prefix) as? [String]) ?? [] {
-            let parts = name.dropFirst(prefix.count).split(separator: "@")
-            guard parts.count == 2, let data = Data(base64Encoded: String(parts[0])), let key = String(data: data, encoding: .utf8) else { continue }
-            keys.insert(key)
+        for prefix in ["history@v2@", "history@v2h@"] {
+            for name in (self.lldb?.keys(prefix) as? [String]) ?? [] {
+                let parts = name.dropFirst(prefix.count).split(separator: "@")
+                guard parts.count == 2, let data = Data(base64Encoded: String(parts[0])), let key = String(data: data, encoding: .utf8) else { continue }
+                keys.insert(key)
+            }
         }
         return keys
     }
@@ -487,8 +488,19 @@ public class DB {
         return self.lldb?.insertMany(values, deleteMany: remove) ?? false
     }
     
-    private func prune(before: Date) -> Bool {
-        guard let timestamp = self.historyTimestamp(before) else { return false }
-        return self.lldb?.delete(before: "history@", timestamp: timestamp) ?? false
+    // Hourly buckets are kept while any part of their hour is within the retention.
+    // The full scan runs once per launch, later cleanups only touch the expired range of each known key.
+    private func prune(before: Date, all: Bool) {
+        let hour = self.historyHour(before)
+        guard let minuteTimestamp = self.historyTimestamp(before), let hourTimestamp = self.historyTimestamp(hour) else { return }
+        if all {
+            _ = self.lldb?.delete(before: "history@", timestamp: hourTimestamp)
+        }
+        for key in self.historyKeys ?? [] {
+            let minutes = self.historyPrefix(key)
+            let hours = self.historyPrefix(key, hourly: true)
+            _ = self.lldb?.deleteRange(minutes, to: "\(minutes)\(minuteTimestamp)")
+            _ = self.lldb?.deleteRange(hours, to: "\(hours)\(hourTimestamp)")
+        }
     }
 }

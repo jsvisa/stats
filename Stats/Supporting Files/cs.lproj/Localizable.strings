@@ -584,3 +584,12 @@
 "Login to System Stats to see your devices" = "Přihlaste se do System Stats, abyste viděli svá zařízení"; // qwen3.8:27b
 "Monitor HTTP, ICMP and custom endpoints" = "Sledovat HTTP, ICMP a vlastní koncové body"; // qwen3.8:27b
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "Sledujte a ovládejte své Macs kdekoli. Přihlaste se ke svému účtu System Stats a zobrazte si všechna svá zařízení a hostitele na jednom místě."; // qwen3.8:27b
+"History retention" = "History retention";
+"1 day" = "1 day";
+"7 days" = "7 days";
+"30 days" = "30 days";
+"90 days" = "90 days";
+"Live" = "Live";
+"hour" = "hour";
+"hours" = "hours";
+"min" = "min";

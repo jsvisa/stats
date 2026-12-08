@@ -28,6 +28,7 @@
 -(bool)deleteOne:(NSString *)key;
 -(bool)deleteMany:(NSArray*)keys;
 -(bool)deleteBefore:(NSString *)prefix timestamp:(NSString *)timestamp;
+-(bool)deleteRange:(NSString *)start to:(NSString *)end;
 
 -(void)compactIfNeeded;
 -(void)close;

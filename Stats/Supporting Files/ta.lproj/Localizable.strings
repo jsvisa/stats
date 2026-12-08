@@ -584,3 +584,12 @@
 "Login to System Stats to see your devices" = "System Stats இல் உள்நுழைந்து உங்கள் சாதனங்களைக் காணவும்"; // qwen3.8:27b
 "Monitor HTTP, ICMP and custom endpoints" = "HTTP, ICMP மற்றும் தனிப்பயன் எண்ட்பாய்ண்டுகளை கண்காணிக்கவும்"; // qwen3.8:27b
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "எங்கிருந்தாலும் உங்கள் Macs-ஐ கண்காணிக்கவும் மற்றும் கட்டுப்படுத்தவும். உங்கள் அனைத்து சாதனங்களையும் ஹோஸ்ட்களையும் ஒரே இடத்தில் காண, உங்கள் System Stats கணக்கில் உள்நுழையவும்."; // qwen3.8:27b
+"History retention" = "History retention";
+"1 day" = "1 day";
+"7 days" = "7 days";
+"30 days" = "30 days";
+"90 days" = "90 days";
+"Live" = "Live";
+"hour" = "hour";
+"hours" = "hours";
+"min" = "min";

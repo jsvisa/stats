@@ -206,10 +206,15 @@ internal class Preview: PreviewWrapper {
         }
         
         let view = HistoryRangeView(key: "\(self.module.stringValue)@UsageReader", live: chart, history: historyChart) { range, slots, buckets in
-            suffix = range.interval >= 3600 ? " / \(localizedString("hour"))" : " / \(Int(range.interval / 60)) min"
+            let hours = Int(range.interval / 3600)
+            if hours > 1 {
+                suffix = " / \(hours) \(localizedString("hours"))"
+            } else {
+                suffix = hours == 1 ? " / \(localizedString("hour"))" : " / \(Int(range.interval / 60)) \(localizedString("min"))"
+            }
             historyChart.setLegendFormat(range.legendFormat)
             let traffic: (String) -> [DoubleValue?] = { path in
-                slots.map { ts in buckets[ts].map { DoubleValue($0.values[path]?.sum ?? 0, at: ts) } }
+                slots.map { ts in buckets[ts]?.values[path]?.sum.map { DoubleValue($0, at: ts) } }
             }
             historyChart.setPoints(upload: traffic("/field:bandwidth/field:upload"), download: traffic("/field:bandwidth/field:download"))
         }
