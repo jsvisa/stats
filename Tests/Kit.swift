@@ -165,5 +165,57 @@ class KitTests: XCTestCase {
         XCTAssertEqual(HistoryRange.day.duration / HistoryRange.day.interval, 288)
         XCTAssertEqual(HistoryRange.week.duration / HistoryRange.week.interval, 168)
         XCTAssertEqual(HistoryRange.month.duration / HistoryRange.month.interval, 720)
+        XCTAssertEqual(HistoryRange.quarter.duration / HistoryRange.quarter.interval, 720)
+    }
+    
+    private struct TrafficSample: Codable {
+        var download: Int
+    }
+    
+    func testDB_rollupKeepsExactHourlyTraffic() throws {
+        let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("StatsTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: path) }
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let db = DB(paths: [path])
+        
+        // Three hours of 7s samples, older than the one day kept at minute resolution.
+        let start = Date(timeIntervalSince1970: (floor(Date().timeIntervalSince1970 / 3600) - 30) * 3600)
+        var expected: [Date: Double] = [:]
+        var at = start
+        var i = 0
+        while at.addingTimeInterval(7) <= start.addingTimeInterval(3 * 3600) {
+            let previous = at
+            at = at.addingTimeInterval(7)
+            let value = 1_000 + (i * 7_919) % 100_000
+            db.recordHistory(key: "Test@Reader", value: TrafficSample(download: value), at: at, duration: 7)
+            // A sample crossing an hour is split proportionally to its duration.
+            var from = previous
+            while from < at {
+                let hour = Date(timeIntervalSince1970: floor(from.timeIntervalSince1970 / 3600) * 3600)
+                let to = min(hour.addingTimeInterval(3600), at)
+                expected[hour, default: 0] += Double(value) * to.timeIntervalSince(from) / 7
+                from = to
+            }
+            i += 1
+        }
+        db.flush()
+        db.historyRetentionChanged()
+        db.flush()
+        
+        let loaded = expectation(description: "history")
+        var buckets: [HistoryBucket] = []
+        db.loadHistory(key: "Test@Reader", from: start, to: start.addingTimeInterval(3 * 3600), interval: 60) { list in
+            buckets = list
+            loaded.fulfill()
+        }
+        wait(for: [loaded], timeout: 10)
+        
+        // Only hourly buckets are left, minute buckets were removed by the rollup.
+        XCTAssertEqual(buckets.map{ $0.timestamp }, (0..<3).map{ start.addingTimeInterval(TimeInterval($0) * 3600) })
+        for bucket in buckets {
+            let value = try XCTUnwrap(bucket.values["/field:download"])
+            XCTAssertEqual(try XCTUnwrap(value.sum), try XCTUnwrap(expected[bucket.timestamp]), accuracy: 1e-6)
+        }
+        XCTAssertEqual(buckets.compactMap{ $0.values["/field:download"]?.duration }.reduce(0, +), at.timeIntervalSince(start), accuracy: 1e-6)
     }
 }

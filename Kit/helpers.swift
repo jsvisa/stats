@@ -2532,7 +2532,7 @@ public class PopupValuesBlocks: NSStackView {
 }
 
 public enum HistoryRange: Int, CaseIterable {
-    case live, hour, day, week, month
+    case live, hour, day, week, month, quarter
     
     public var title: String {
         switch self {
@@ -2541,6 +2541,7 @@ public enum HistoryRange: Int, CaseIterable {
         case .day: return "24h"
         case .week: return "7d"
         case .month: return "30d"
+        case .quarter: return "90d"
         }
     }
     
@@ -2551,6 +2552,7 @@ public enum HistoryRange: Int, CaseIterable {
         case .day: return 24*60*60
         case .week: return 7*24*60*60
         case .month: return 30*24*60*60
+        case .quarter: return 90*24*60*60
         }
     }
     
@@ -2560,13 +2562,14 @@ public enum HistoryRange: Int, CaseIterable {
         case .live, .hour: return 60
         case .day: return 5*60
         case .week, .month: return 60*60
+        case .quarter: return 3*60*60
         }
     }
     
     public var legendFormat: String {
         switch self {
         case .live, .hour, .day: return "HH:mm"
-        case .week, .month: return "dd/MM"
+        case .week, .month, .quarter: return "dd/MM"
         }
     }
 }
@@ -2581,6 +2584,7 @@ public class HistoryRangeView: NSStackView {
     private let history: NSView
     private let render: (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void
     private var request: Int = 0
+    private var timer: Timer?
     
     public init(key: String, live: NSView, history: NSView, render: @escaping (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void) {
         self.key = key
@@ -2612,8 +2616,15 @@ public class HistoryRangeView: NSStackView {
     
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        self.timer?.invalidate()
+        self.timer = nil
         guard self.window != nil else { return }
-        let retention = TimeInterval(Store.shared.int(key: DB.historyRetentionKey, defaultValue: DB.historyRetentionDefault)) * 24*60*60
+        // History is persisted once a minute, keep the selected range up to date while visible.
+        self.timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self, self.window?.isVisible ?? false else { return }
+            self.reload()
+        }
+        let retention = DB.shared.historyRetention
         for range in HistoryRange.allCases {
             self.control.setEnabled(range.duration <= retention, forSegment: range.rawValue)
         }

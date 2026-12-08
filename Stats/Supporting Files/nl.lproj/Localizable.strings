@@ -584,3 +584,12 @@
 "Login to System Stats to see your devices" = "Log in op System Stats om je apparaten te zien"; // qwen3.8:27b
 "Monitor HTTP, ICMP and custom endpoints" = "Bewaken HTTP-, ICMP- en aangepaste endpoints"; // qwen3.8:27b
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "Monitor en beheer je Macs overal. Log in op je System Stats-account om al je apparaten en hosts op één plek te zien."; // qwen3.8:27b
+"History retention" = "History retention";
+"1 day" = "1 day";
+"7 days" = "7 days";
+"30 days" = "30 days";
+"90 days" = "90 days";
+"Live" = "Live";
+"hour" = "hour";
+"hours" = "hours";
+"min" = "min";

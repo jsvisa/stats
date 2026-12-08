@@ -258,6 +258,22 @@ using namespace std;
     }
 }
 
+-(bool)deleteRange:(NSString *)start to:(NSString *)end {
+    leveldb::ReadOptions readOptions;
+    readOptions.fill_cache = false;
+    leveldb::Iterator *it = db->NewIterator(readOptions);
+    leveldb::Slice endSlice = leveldb::Slice(end.UTF8String);
+    leveldb::WriteBatch batch;
+    
+    for (it->Seek(leveldb::Slice(start.UTF8String)); it->Valid() && it->key().compare(endSlice) < 0; it->Next()) {
+        batch.Delete(it->key());
+    }
+    bool success = it->status().ok();
+    delete it;
+    
+    return success && self->db->Write(leveldb::WriteOptions(), &batch).ok();
+}
+
 -(void)close {
     delete self->db;
 }
