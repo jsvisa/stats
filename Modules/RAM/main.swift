@@ -130,7 +130,7 @@ public class RAM: Module {
             self?.processReader?.setInterval(value)
         }
         
-        self.usageReader = UsageReader(.RAM) { [weak self] value in
+        self.usageReader = UsageReader(.RAM, history: true) { [weak self] value in
             self?.loadCallback(value)
         }
         self.processReader = ProcessReader(.RAM) { [weak self] value in

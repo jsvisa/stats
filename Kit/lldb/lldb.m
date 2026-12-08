@@ -88,6 +88,22 @@ using namespace std;
     return s.ok();
 }
 
+-(bool)insertMany:(NSDictionary<NSString *, NSString *> *)values deleteMany:(NSArray *)keys {
+    leveldb::WriteBatch batch;
+    for (NSString *key in keys) {
+        batch.Delete(leveldb::Slice(key.UTF8String));
+    }
+    for (NSString *key in values) {
+        NSString *value = values[key];
+        batch.Put(leveldb::Slice(key.UTF8String), leveldb::Slice(value.UTF8String));
+    }
+    
+    leveldb::WriteOptions writeOptions;
+    writeOptions.sync = true;
+    leveldb::Status s = self->db->Write(writeOptions, &batch);
+    return s.ok();
+}
+
 -(NSString *)findOne:(NSString *)key {
     ostringstream keyStream;
     keyStream << key.UTF8String;

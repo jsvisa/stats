@@ -70,7 +70,8 @@ internal class Preview: PreviewWrapper {
         splitView.addArrangedSubview(PreferencesSection(title: localizedString("Swap"), [self.swapView()]))
         
         self.addArrangedSubview(PreferencesSection([self.usageView()]))
-        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), [self.historyView()]))
+        let history = self.historyView()
+        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: history.control, [history]))
         self.addArrangedSubview(splitView)
         
         self.addArrangedSubview(self.topProcesses())
@@ -182,18 +183,25 @@ internal class Preview: PreviewWrapper {
         return view
     }
     
-    private func historyView() -> NSView {
-        let view: NSStackView = NSStackView()
-        view.orientation = .vertical
-        view.distribution = .fillEqually
-        view.spacing = Constants.Settings.margin*2
-        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
-        
+    private func historyView() -> HistoryRangeView {
         let chart = LineChartView(history: self.loadHistory)
         chart.setColor(self.chartColor)
         chart.setLegend(x: true, y: true)
         self.loadLineChart = chart
-        view.addArrangedSubview(chart)
+        
+        let historyChart = LineChartView(animation: false)
+        historyChart.setColor(self.chartColor)
+        historyChart.setLegend(x: true, y: true)
+        
+        let view = HistoryRangeView(key: "\(self.module.stringValue)@UsageReader", live: chart, history: historyChart) { range, slots, buckets in
+            historyChart.setLegendFormat(range.legendFormat)
+            historyChart.setPoints(slots.map { ts -> DoubleValue? in
+                guard let total = buckets[ts]?.values["/field:total"]?.average, total > 0,
+                      let free = buckets[ts]?.values["/field:free"]?.average else { return nil }
+                return DoubleValue((total - free) / total, at: ts)
+            })
+        }
+        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
         
         return view
     }

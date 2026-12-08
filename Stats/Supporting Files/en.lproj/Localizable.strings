@@ -584,3 +584,10 @@
 "Login to System Stats to see your devices" = "Login to System Stats to see your devices";
 "Monitor HTTP, ICMP and custom endpoints" = "Monitor HTTP, ICMP and custom endpoints";
 "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place." = "Monitor and control your Macs from anywhere. Sign in to your System Stats account to see all your devices and hosts in one place.";
+"History retention" = "History retention";
+"1 day" = "1 day";
+"7 days" = "7 days";
+"30 days" = "30 days";
+"90 days" = "90 days";
+"Live" = "Live";
+"hour" = "hour";

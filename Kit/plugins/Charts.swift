@@ -291,10 +291,10 @@ public final class LineChartData {
         self.head = 0
     }
     
-    public func setPoints(_ points: [DoubleValue]) {
+    public func setPoints(_ points: [DoubleValue?]) {
         self.lock.lock()
         defer { self.lock.unlock() }
-        self.points = points.map { Optional($0) }
+        self.points = points.count >= 2 ? points : Array(repeating: nil, count: 2 - points.count) + points
         self.head = 0
     }
     
@@ -756,7 +756,7 @@ public class LineChartView: ChartView {
         self.displayIfVisible()
     }
     
-    public func setPoints(_ newPoints: [DoubleValue]) {
+    public func setPoints(_ newPoints: [DoubleValue?]) {
         self.history.setPoints(newPoints)
         self.onMain { [weak self] in
             self?.plot.layer?.removeAnimation(forKey: "slide")
@@ -802,6 +802,13 @@ public class LineChartView: ChartView {
     
     public func setToolTipFunc(_ newValue: ((DoubleValue) -> String)?) {
         self.write { self.toolTipFunc = newValue }
+    }
+    
+    public func setLegendFormat(_ format: String) {
+        self.onMain { [weak self] in
+            self?.legendDateFormatter.dateFormat = format
+            self?.displayIfVisible()
+        }
     }
     
     public func setTooltipEnabled(_ newValue: Bool) {
@@ -999,6 +1006,20 @@ public class NetworkChartView: ChartView {
     public func setTooltipState(_ newState: Bool) {
         self.inChart.setTooltipEnabled(newState)
         self.outChart.setTooltipEnabled(newState)
+    }
+    
+    public func setToolTipFunc(_ newValue: @escaping (DoubleValue) -> String) {
+        self.inChart.setToolTipFunc(newValue)
+        self.outChart.setToolTipFunc(newValue)
+    }
+    
+    public func setLegendFormat(_ format: String) {
+        self.inChart.setLegendFormat(format)
+    }
+    
+    public func setPoints(upload: [DoubleValue?], download: [DoubleValue?]) {
+        self.inChart.setPoints(download)
+        self.outChart.setPoints(upload)
     }
     
     public func setLegend(x: Bool, y: Bool) {
