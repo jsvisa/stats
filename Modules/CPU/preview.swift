@@ -87,7 +87,8 @@ internal class Preview: PreviewWrapper {
     
     public override func loadContent() {
         self.addArrangedSubview(PreferencesSection([self.totalView()]))
-        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), [self.historyView()]))
+        let history = self.historyView()
+        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: history.control, [history]))
         self.addArrangedSubview(PreferencesSection(title: localizedString("Load per core"), [self.coresView()]))
         
         let splitView = NSStackView()
@@ -225,18 +226,23 @@ internal class Preview: PreviewWrapper {
         return view
     }
     
-    private func historyView() -> NSView {
-        let view: NSStackView = NSStackView()
-        view.orientation = .vertical
-        view.distribution = .fillEqually
-        view.spacing = Constants.Settings.margin*2
-        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
-        
+    private func historyView() -> HistoryRangeView {
         let chart = LineChartView(history: self.chartHistory)
         chart.setColor(self.chartColor)
         chart.setLegend(x: true, y: true)
         self.loadLineChart = chart
-        view.addArrangedSubview(chart)
+        
+        let historyChart = LineChartView(animation: false)
+        historyChart.setColor(self.chartColor)
+        historyChart.setLegend(x: true, y: true)
+        
+        let view = HistoryRangeView(key: "\(self.module.stringValue)@LoadReader", live: chart, history: historyChart) { range, slots, buckets in
+            historyChart.setLegendFormat(range.legendFormat)
+            historyChart.setPoints(slots.map { ts in
+                buckets[ts]?.values["/field:totalUsage"].map { DoubleValue($0.average, at: ts) }
+            })
+        }
+        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
         
         return view
     }

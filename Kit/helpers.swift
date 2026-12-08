@@ -1490,7 +1490,7 @@ public class PreferencesSection: NSStackView {
     private let container: NSStackView = NSStackView()
     private var subtitleField: NSTextField?
     
-    public init(title: String = "", subtitle: String = "", id: String? = nil, _ components: [NSView] = []) {
+    public init(title: String = "", subtitle: String = "", id: String? = nil, accessory: NSView? = nil, _ components: [NSView] = []) {
         super.init(frame: .zero)
         
         self.orientation = .vertical
@@ -1500,8 +1500,8 @@ public class PreferencesSection: NSStackView {
             self.identifier = NSUserInterfaceItemIdentifier(id)
         }
         
-        if !title.isEmpty || !subtitle.isEmpty {
-            self.addHeader(title: title, subtitle: subtitle)
+        if !title.isEmpty || !subtitle.isEmpty || accessory != nil {
+            self.addHeader(title: title, subtitle: subtitle, accessory: accessory)
         }
         
         self.container.orientation = .vertical
@@ -1531,7 +1531,7 @@ public class PreferencesSection: NSStackView {
         self.container.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.025).cgColor
     }
     
-    private func addHeader(title: String, subtitle: String) {
+    private func addHeader(title: String, subtitle: String, accessory: NSView? = nil) {
         let view = NSStackView()
         view.heightAnchor.constraint(equalToConstant: 26).isActive = true
         
@@ -1552,6 +1552,9 @@ public class PreferencesSection: NSStackView {
         view.addArrangedSubview(firstField)
         view.addArrangedSubview(NSView())
         view.addArrangedSubview(secondField)
+        if let accessory {
+            view.addArrangedSubview(accessory)
+        }
         
         self.addArrangedSubview(view)
     }
@@ -2525,5 +2528,124 @@ public class PopupValuesBlocks: NSStackView {
         header.widthAnchor.constraint(lessThanOrEqualTo: block.widthAnchor).isActive = true
         field.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
         return field
+    }
+}
+
+public enum HistoryRange: Int, CaseIterable {
+    case live, hour, day, week, month
+    
+    public var title: String {
+        switch self {
+        case .live: return localizedString("Live")
+        case .hour: return "1h"
+        case .day: return "24h"
+        case .week: return "7d"
+        case .month: return "30d"
+        }
+    }
+    
+    public var duration: TimeInterval {
+        switch self {
+        case .live: return 0
+        case .hour: return 60*60
+        case .day: return 24*60*60
+        case .week: return 7*24*60*60
+        case .month: return 30*24*60*60
+        }
+    }
+    
+    // Size of one chart point; history older than one day is stored hourly.
+    public var interval: TimeInterval {
+        switch self {
+        case .live, .hour: return 60
+        case .day: return 5*60
+        case .week, .month: return 60*60
+        }
+    }
+    
+    public var legendFormat: String {
+        switch self {
+        case .live, .hour, .day: return "HH:mm"
+        case .week, .month: return "dd/MM"
+        }
+    }
+}
+
+// Switches a live chart with a chart rendered from the persistent history.
+public class HistoryRangeView: NSStackView {
+    public let control: NSSegmentedControl
+    public private(set) var range: HistoryRange = .live
+    
+    private let key: String
+    private let live: NSView
+    private let history: NSView
+    private let render: (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void
+    private var request: Int = 0
+    
+    public init(key: String, live: NSView, history: NSView, render: @escaping (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void) {
+        self.key = key
+        self.live = live
+        self.history = history
+        self.render = render
+        self.control = NSSegmentedControl(labels: HistoryRange.allCases.map{ $0.title }, trackingMode: .selectOne, target: nil, action: nil)
+        
+        super.init(frame: .zero)
+        
+        self.orientation = .vertical
+        self.distribution = .fill
+        self.spacing = 0
+        
+        self.control.controlSize = .small
+        self.control.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        self.control.selectedSegment = HistoryRange.live.rawValue
+        self.control.target = self
+        self.control.action = #selector(self.select)
+        
+        self.history.isHidden = true
+        self.addArrangedSubview(self.live)
+        self.addArrangedSubview(self.history)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard self.window != nil else { return }
+        let retention = TimeInterval(Store.shared.int(key: DB.historyRetentionKey, defaultValue: DB.historyRetentionDefault)) * 24*60*60
+        for range in HistoryRange.allCases {
+            self.control.setEnabled(range.duration <= retention, forSegment: range.rawValue)
+        }
+        if self.range.duration > retention {
+            self.control.selectedSegment = HistoryRange.live.rawValue
+        }
+        self.select()
+    }
+    
+    @objc private func select() {
+        self.range = HistoryRange(rawValue: self.control.selectedSegment) ?? .live
+        self.live.isHidden = self.range != .live
+        self.history.isHidden = self.range == .live
+        self.reload()
+    }
+    
+    public func reload() {
+        let range = self.range
+        guard range != .live else { return }
+        self.request += 1
+        let request = self.request
+        
+        let interval = range.interval
+        let now = Date()
+        let start = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / interval) * interval) - range.duration + interval)
+        DB.shared.loadHistory(key: self.key, from: start, to: now, interval: interval) { [weak self] list in
+            guard let self, self.request == request else { return }
+            var buckets: [Date: HistoryBucket] = [:]
+            list.forEach{ buckets[$0.timestamp] = $0 }
+            let count = Int((range.duration / interval).rounded())
+            let slots = (0..<count).map{ start.addingTimeInterval(TimeInterval($0) * interval) }
+            self.render(range, slots, buckets)
+        }
     }
 }

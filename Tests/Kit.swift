@@ -10,7 +10,7 @@
 //
 
 import XCTest
-import Kit
+@testable import Kit
 
 class KitTests: XCTestCase {
     func testIsNewestVersion_release() throws {
@@ -88,5 +88,82 @@ class KitTests: XCTestCase {
         XCTAssertEqual(Units(bytes: 99_999_000).getReadableSpeed(unit: "MB"), "100.00 MB/s")
         XCTAssertEqual(Units(bytes: 123_450_000).getReadableSpeed(unit: "MB"), "123.45 MB/s")
         XCTAssertEqual(Units(bytes: 1_000_000_000).getReadableSpeed(unit: "KB"), "1000000.00 KB/s")
+    }
+    
+    func testHistoryStatisticMerge_keepsExactSum() throws {
+        // A minute of 1s network samples with uneven durations rolled into one value.
+        var samples: [(value: Double, duration: TimeInterval)] = []
+        for i in 0..<60 {
+            let duration: TimeInterval = i % 3 == 0 ? 0.5 : 1
+            samples.append((Double(i * 1_000 + 7), duration))
+        }
+        var total = HistoryStatistic(average: samples[0].value, minimum: samples[0].value, maximum: samples[0].value, count: 1, duration: samples[0].duration, sum: samples[0].value)
+        for s in samples.dropFirst() {
+            total.merge(HistoryStatistic(average: s.value, minimum: s.value, maximum: s.value, count: 1, duration: s.duration, sum: s.value))
+        }
+        
+        let traffic: Double = samples.map{ $0.value }.reduce(0, +)
+        XCTAssertEqual(total.sum, traffic)
+        XCTAssertEqual(total.count, 60)
+        let duration: TimeInterval = samples.map{ $0.duration }.reduce(0, +)
+        XCTAssertEqual(total.duration, duration)
+        XCTAssertEqual(total.minimum, 7)
+        XCTAssertEqual(total.maximum, 59_007)
+        let weighted: Double = samples.map{ $0.value * $0.duration }.reduce(0, +) / duration
+        XCTAssertEqual(total.average, weighted, accuracy: 1e-6)
+    }
+    
+    func testHistoryStatisticMerge_dropsSumOfLegacyValues() throws {
+        var value = HistoryStatistic(average: 1, minimum: 1, maximum: 1, count: 1, duration: 1, sum: 1)
+        value.merge(HistoryStatistic(average: 2, minimum: 2, maximum: 2, count: 1, duration: 1))
+        XCTAssertNil(value.sum)
+        XCTAssertTrue(value.isValid)
+    }
+    
+    func testHistoryBucket_hourlyRollup() throws {
+        let hour = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = Data("{}".utf8)
+        var rolled: HistoryBucket? = nil
+        var traffic: Double = 0
+        for minute in 0..<60 {
+            let value = Double(minute)
+            traffic += value * 60
+            let bucket = HistoryBucket(
+                timestamp: hour.addingTimeInterval(TimeInterval(minute * 60)),
+                recordedAt: hour.addingTimeInterval(TimeInterval(minute * 60 + 59)),
+                snapshot: snapshot,
+                values: ["/field:value": HistoryStatistic(average: value, minimum: value, maximum: value, count: 60, duration: 60, sum: value * 60)]
+            )
+            if rolled == nil {
+                rolled = bucket.rebased(to: hour)
+            } else {
+                rolled?.merge(bucket)
+            }
+        }
+        
+        let value = try XCTUnwrap(rolled?.values["/field:value"])
+        XCTAssertEqual(rolled?.timestamp, hour)
+        XCTAssertEqual(rolled?.recordedAt, hour.addingTimeInterval(59 * 60 + 59))
+        XCTAssertEqual(value.sum, traffic)
+        XCTAssertEqual(value.count, 3_600)
+        XCTAssertEqual(value.duration, 3_600)
+        XCTAssertEqual(value.minimum, 0)
+        XCTAssertEqual(value.maximum, 59)
+        XCTAssertEqual(value.average, 29.5, accuracy: 1e-9)
+        XCTAssertTrue(rolled?.isValid ?? false)
+    }
+    
+    func testHistoryBucket_decodesWithoutSum() throws {
+        let json = #"{"timestamp":0,"recordedAt":0,"snapshot":"e30=","values":{"/field:a":{"average":1,"minimum":1,"maximum":1,"count":1,"duration":1}}}"#
+        let bucket = try JSONDecoder().decode(HistoryBucket.self, from: Data(json.utf8))
+        XCTAssertNil(bucket.values["/field:a"]?.sum)
+        XCTAssertTrue(bucket.isValid)
+    }
+    
+    func testHistoryRange_pointsPerRange() throws {
+        XCTAssertEqual(HistoryRange.hour.duration / HistoryRange.hour.interval, 60)
+        XCTAssertEqual(HistoryRange.day.duration / HistoryRange.day.interval, 288)
+        XCTAssertEqual(HistoryRange.week.duration / HistoryRange.week.interval, 168)
+        XCTAssertEqual(HistoryRange.month.duration / HistoryRange.month.interval, 720)
     }
 }

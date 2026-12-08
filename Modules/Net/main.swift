@@ -188,7 +188,7 @@ public class Network: Module {
         )
         guard self.available else { return }
         
-        self.usageReader = UsageReader(.network) { [weak self] value in
+        self.usageReader = UsageReader(.network, history: true) { [weak self] value in
             guard let self, var value else { return }
             // The reader replays its saved snapshot during initialization.
             if self.usageReader == nil { value.bandwidth = Bandwidth() }

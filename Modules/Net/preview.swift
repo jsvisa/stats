@@ -92,7 +92,8 @@ internal class Preview: PreviewWrapper {
         self.loadColors()
         
         self.addArrangedSubview(PreferencesSection([self.usageView()]))
-        self.addArrangedSubview(PreferencesSection([self.historyView()]))
+        let history = self.historyView()
+        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: history.control, [history]))
         self.addArrangedSubview(PreferencesSection(title: localizedString("Connectivity history"), [self.connectivityView()]))
         
         let splitView = NSStackView()
@@ -189,18 +190,30 @@ internal class Preview: PreviewWrapper {
         return view
     }
     
-    private func historyView() -> NSView {
-        let view: NSStackView = NSStackView()
-        view.orientation = .vertical
-        view.distribution = .fillEqually
-        view.spacing = Constants.Settings.margin*2
-        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
-        
+    private func historyView() -> HistoryRangeView {
         let chart = NetworkChartView(num: 600, history: self.chartHistory)
         self.chart = chart
         chart.setColors(in: self.downloadColor, out: self.uploadColor)
         chart.setLegend(x: true, y: false)
-        view.addArrangedSubview(chart)
+        
+        // Long ranges show the traffic transferred per chart point instead of the speed.
+        let historyChart = NetworkChartView(num: 2, animation: false)
+        historyChart.setColors(in: self.downloadColor, out: self.uploadColor)
+        historyChart.setLegend(x: true, y: false)
+        var suffix = ""
+        historyChart.setToolTipFunc { v in
+            "\(Units(bytes: Int64(v.value)).getReadableMemory())\(suffix)"
+        }
+        
+        let view = HistoryRangeView(key: "\(self.module.stringValue)@UsageReader", live: chart, history: historyChart) { range, slots, buckets in
+            suffix = range.interval >= 3600 ? " / \(localizedString("hour"))" : " / \(Int(range.interval / 60)) min"
+            historyChart.setLegendFormat(range.legendFormat)
+            let traffic: (String) -> [DoubleValue?] = { path in
+                slots.map { ts in buckets[ts].map { DoubleValue($0.values[path]?.sum ?? 0, at: ts) } }
+            }
+            historyChart.setPoints(upload: traffic("/field:bandwidth/field:upload"), download: traffic("/field:bandwidth/field:download"))
+        }
+        view.heightAnchor.constraint(equalToConstant: 140).isActive = true
         
         return view
     }

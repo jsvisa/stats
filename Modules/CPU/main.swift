@@ -140,7 +140,7 @@ public class CPU: Module {
         )
         guard self.available else { return }
         
-        self.loadReader = LoadReader(.CPU) { [weak self] value in
+        self.loadReader = LoadReader(.CPU, history: true) { [weak self] value in
             self?.loadCallback(value)
         }
         self.processReader = ProcessReader(.CPU) { [weak self] value in
