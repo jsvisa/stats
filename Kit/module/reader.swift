@@ -149,8 +149,14 @@ open class Reader<T: Codable>: NSObject, ReaderInternal_p {
             guard elapsed > 0, elapsed <= interval * 3 else { return }
             guard abs(date.timeIntervalSince(previous.date) - elapsed) < max(interval, 1) else { return }
             
-            DB.shared.recordHistory(key: "\(self.module.stringValue)@\(self.name)", value: value, at: date, duration: elapsed)
+            DB.shared.recordHistory(key: "\(self.module.stringValue)@\(self.name)", value: self.historyValue(value, duration: elapsed), at: date, duration: elapsed)
         }
+    }
+
+    // The value stored in the persistent history for a sample covering `duration` seconds.
+    // Readers override it to add derived fields or to leave out values that are not valid for a sample.
+    open func historyValue(_ value: T, duration: TimeInterval) -> any Encodable {
+        value
     }
     
     open func start() {

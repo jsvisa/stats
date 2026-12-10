@@ -216,6 +216,15 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         set { self.variablesQueue.sync { self._detailsInProgress = newValue } }
     }
     
+    // Bandwidth is the amount transferred during one reading, the history also keeps it per second,
+    // so the slowest and fastest speeds stay true when the update interval changes or a reading is late.
+    override func historyValue(_ value: Network_Usage, duration: TimeInterval) -> any Encodable {
+        HistoryExtendedValue(value, key: "rate", extra: Network_Rate(
+            upload: Double(value.bandwidth.upload) / duration,
+            download: Double(value.bandwidth.download) / duration
+        ))
+    }
+    
     public override func setup() {
         self.reachability.reachable = { [weak self] in
             guard let self else { return }
@@ -1070,6 +1079,11 @@ internal class ConnectivityReader: Reader<Network_Connectivity> {
     
     override func setup() {
         self.setInterval(Store.shared.int(key: "Network_updateICMPInterval", defaultValue: 1))
+    }
+    
+    // The latency of a failed check is the previous one, so it is only kept while online.
+    override func historyValue(_ value: Network_Connectivity, duration: TimeInterval) -> any Encodable {
+        Network_ConnectivityHistory(online: value.status ? 1 : 0, latency: value.status ? value.latency : nil)
     }
     
     deinit {

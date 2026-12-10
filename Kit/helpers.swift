@@ -2575,9 +2575,15 @@ public enum HistoryRange: Int, CaseIterable {
 }
 
 // Switches a live chart with a chart rendered from the persistent history.
+// Views linked to it follow its range, so several histories show the same period.
 public class HistoryRangeView: NSStackView {
     public let control: NSSegmentedControl
     public private(set) var range: HistoryRange = .live
+    
+    // Called with every bucket of the loaded period. When `liveDuration` is set, Live also loads that many
+    // seconds of stored history for it.
+    public var summary: ((_ range: HistoryRange, _ buckets: [HistoryBucket]) -> Void)? = nil
+    public var liveDuration: TimeInterval = 0
     
     private let key: String
     private let live: NSView
@@ -2585,6 +2591,8 @@ public class HistoryRangeView: NSStackView {
     private let render: (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void
     private var request: Int = 0
     private var timer: Timer?
+    private weak var leader: HistoryRangeView?
+    private var followers: [HistoryRangeView] = []
     
     public init(key: String, live: NSView, history: NSView, render: @escaping (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void) {
         self.key = key
@@ -2614,15 +2622,28 @@ public class HistoryRangeView: NSStackView {
         fatalError("init(coder:) has not been implemented")
     }
     
+    // The linked view uses the range selected in this view and is refreshed with it.
+    public func link(_ view: HistoryRangeView) {
+        guard view !== self, !self.followers.contains(where: { $0 === view }) else { return }
+        view.leader = self
+        self.followers.append(view)
+        view.apply(self.range)
+    }
+    
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         self.timer?.invalidate()
         self.timer = nil
         guard self.window != nil else { return }
+        if let leader = self.leader {
+            self.apply(leader.range)
+            return
+        }
         // History is persisted once a minute, keep the selected range up to date while visible.
         self.timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             guard let self, self.window?.isVisible ?? false else { return }
             self.reload()
+            self.followers.forEach{ $0.reload() }
         }
         let retention = DB.shared.historyRetention
         for range in HistoryRange.allCases {
@@ -2635,20 +2656,35 @@ public class HistoryRangeView: NSStackView {
     }
     
     @objc private func select() {
-        self.range = HistoryRange(rawValue: self.control.selectedSegment) ?? .live
-        self.live.isHidden = self.range != .live
-        self.history.isHidden = self.range == .live
+        let range = HistoryRange(rawValue: self.control.selectedSegment) ?? .live
+        self.apply(range)
+        self.followers.forEach{ $0.apply(range) }
+    }
+    
+    private func apply(_ range: HistoryRange) {
+        self.range = range
+        self.control.selectedSegment = range.rawValue
+        self.live.isHidden = range != .live
+        self.history.isHidden = range == .live
         self.reload()
     }
     
     public func reload() {
         let range = self.range
-        guard range != .live else { return }
         self.request += 1
         let request = self.request
+        let now = Date()
+        
+        guard range != .live else {
+            guard let summary = self.summary, self.liveDuration > 0 else { return }
+            DB.shared.loadHistory(key: self.key, from: now.addingTimeInterval(-self.liveDuration), to: now) { [weak self] list in
+                guard let self, self.request == request else { return }
+                summary(range, list)
+            }
+            return
+        }
         
         let interval = range.interval
-        let now = Date()
         let start = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / interval) * interval) - range.duration + interval)
         DB.shared.loadHistory(key: self.key, from: start, to: now, interval: interval) { [weak self] list in
             guard let self, self.request == request else { return }
@@ -2657,6 +2693,7 @@ public class HistoryRangeView: NSStackView {
             let count = Int((range.duration / interval).rounded())
             let slots = (0..<count).map{ start.addingTimeInterval(TimeInterval($0) * interval) }
             self.render(range, slots, buckets)
+            self.summary?(range, list)
         }
     }
 }
