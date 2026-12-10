@@ -25,6 +25,7 @@ internal class Preview: PreviewWrapper {
     private var historySection: PreferencesSection? = nil
     private var connectivitySection: PreferencesSection? = nil
     private var historyFields: [String: ValueField] = [:]
+    private var historyLabels: [String: NSTextField] = [:]
     private var lastTraffic: (upload: HistorySummary.Traffic, download: HistorySummary.Traffic)? = nil
     private var uptimeField: ValueField? = nil
     private var averageLatencyField: ValueField? = nil
@@ -141,6 +142,7 @@ internal class Preview: PreviewWrapper {
         self.historySection = nil
         self.connectivitySection = nil
         self.historyFields = [:]
+        self.historyLabels = [:]
         self.lastTraffic = nil
         self.uptimeField = nil
         self.averageLatencyField = nil
@@ -267,6 +269,8 @@ internal class Preview: PreviewWrapper {
             self.historyFields["\(direction)/average"] = previewRow(column, title: "\(localizedString("Average")):", value: "—")
             self.historyFields["\(direction)/minimum"] = previewRow(column, title: "\(localizedString("Min")):", value: "—")
             self.historyFields["\(direction)/maximum"] = previewRow(column, title: "\(localizedString("Max")):", value: "—")
+            self.historyLabels["\(direction)/minimum"] = self.label(of: self.historyFields["\(direction)/minimum"])
+            self.historyLabels["\(direction)/maximum"] = self.label(of: self.historyFields["\(direction)/maximum"])
             view.addArrangedSubview(column)
         }
         
@@ -291,7 +295,19 @@ internal class Preview: PreviewWrapper {
             self.historyFields["\(direction)/average"]?.stringValue = speed(value.average)
             self.historyFields["\(direction)/minimum"]?.stringValue = speed(value.minimum)
             self.historyFields["\(direction)/maximum"]?.stringValue = speed(value.maximum)
+            // Min and max only exist for samples recorded with their per second rate; say how much time they cover
+            // when it is less than the totals, e.g. right after upgrading from a version without it.
+            var scope = ""
+            if let duration = value.duration, (value.rateDuration ?? 0) < duration - 60 {
+                scope = " (\(value.rateDuration.map{ self.duration($0) } ?? "—"))"
+            }
+            self.historyLabels["\(direction)/minimum"]?.stringValue = "\(localizedString("Min"))\(scope):"
+            self.historyLabels["\(direction)/maximum"]?.stringValue = "\(localizedString("Max"))\(scope):"
         }
+    }
+    
+    private func label(of field: ValueField?) -> NSTextField? {
+        field?.superview?.subviews.compactMap{ $0 as? NSTextField }.first{ $0 !== field }
     }
     
     // Says which period the statistics cover: the last minutes for Live, otherwise the recorded time of the range.
@@ -300,6 +316,10 @@ internal class Preview: PreviewWrapper {
             return localizedString("Last 10 minutes")
         }
         guard let duration, duration > 0 else { return localizedString("No data") }
+        return localizedString("Recorded", self.duration(duration), range.title)
+    }
+    
+    private func duration(_ duration: TimeInterval) -> String {
         let minutes = max(Int((duration / 60).rounded()), 1)
         let days = minutes / (24*60)
         let hours = (minutes % (24*60)) / 60
@@ -311,7 +331,7 @@ internal class Preview: PreviewWrapper {
         } else {
             value = "\(minutes)m"
         }
-        return localizedString("Recorded", value, range.title)
+        return value
     }
     
     private func connectivityView() -> HistoryRangeView {

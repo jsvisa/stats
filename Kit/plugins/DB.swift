@@ -139,33 +139,24 @@ public enum HistorySummary {
         public let total: Double?
         // Total divided by the recorded time of the amount, so gaps without samples do not lower it.
         public let average: Double?
-        // Slowest and fastest single sample.
+        // Slowest and fastest single sample. Only samples that stored the rate count, so history recorded
+        // before the rate was added has no extremes instead of estimated ones.
         public let minimum: Double?
         public let maximum: Double?
-        // Time covered by the recorded samples.
+        // Time covered by the recorded samples, and by the samples with a rate.
         public let duration: TimeInterval?
+        public let rateDuration: TimeInterval?
     }
 
     public static func traffic(_ buckets: [HistoryBucket], amount: String, rate: String) -> Traffic {
-        // Buckets recorded before the rate was stored only have the amount per reading, their extremes are
-        // divided by the mean reading duration of the bucket.
-        let rates: [HistoryStatistic] = buckets.compactMap { bucket in
-            if let value = bucket.values[rate] {
-                return value
-            }
-            guard let value = bucket.values[amount], value.count > 0 else { return nil }
-            let duration = value.duration / Double(value.count)
-            return HistoryStatistic(average: value.average / duration, minimum: value.minimum / duration,
-                                    maximum: value.maximum / duration, count: value.count, duration: value.duration)
-        }
         let amount = self.statistic(buckets, path: amount)
-        let rate = HistoryStatistic.combine(rates)
+        let rate = self.statistic(buckets, path: rate)
         let total = amount?.sum
         var average: Double? = nil
         if let total, let duration = amount?.duration, duration > 0 {
             average = total / duration
         }
-        return Traffic(total: total, average: average, minimum: rate?.minimum, maximum: rate?.maximum, duration: amount?.duration)
+        return Traffic(total: total, average: average, minimum: rate?.minimum, maximum: rate?.maximum, duration: amount?.duration, rateDuration: rate?.duration)
     }
 
     // Groups consecutive slots into one cell, e.g. hours into days. Missing buckets are skipped,
