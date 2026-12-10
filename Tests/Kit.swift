@@ -390,7 +390,7 @@ class KitTests: XCTestCase {
         XCTAssertNil(cells[2].value)
     }
     
-    // Buckets recorded before the per second rate was stored estimate it from the mean reading duration.
+    // Buckets recorded before the per second rate was stored count for the totals, not for min and max.
     func testHistorySummary_legacyBucketsWithoutRate() throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let snapshot = Data("{}".utf8)
@@ -405,6 +405,8 @@ class KitTests: XCTestCase {
         XCTAssertEqual(traffic.total, 27_000)
         XCTAssertEqual(try XCTUnwrap(traffic.average), 27_000 / 120, accuracy: 1e-9)
         XCTAssertEqual(traffic.minimum, 10)
-        XCTAssertEqual(traffic.maximum, 500)
+        XCTAssertEqual(traffic.maximum, 90)
+        XCTAssertEqual(traffic.duration, 120)
+        XCTAssertEqual(traffic.rateDuration, 60)
     }
 }
