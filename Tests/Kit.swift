@@ -218,4 +218,193 @@ class KitTests: XCTestCase {
         }
         XCTAssertEqual(buckets.compactMap{ $0.values["/field:download"]?.duration }.reduce(0, +), at.timeIntervalSince(start), accuracy: 1e-6)
     }
+    
+    private struct BandwidthSample: Codable {
+        var upload: Int64
+        var download: Int64
+    }
+    private struct UsageSample: Codable {
+        var bandwidth: BandwidthSample
+    }
+    private struct RateSample: Codable {
+        var upload: Double
+        var download: Double
+    }
+    private struct ConnectivitySample: Codable {
+        var online: Double
+        var latency: Double?
+    }
+    
+    private func temporaryDB() throws -> (DB, URL) {
+        let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("StatsTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        return (DB(paths: [path]), path)
+    }
+    
+    private func loadAll(_ db: DB, key: String, from: Date, to: Date, interval: TimeInterval = 60) -> [HistoryBucket] {
+        let loaded = expectation(description: "history")
+        var buckets: [HistoryBucket] = []
+        db.loadHistory(key: key, from: from, to: to, interval: interval) { list in
+            buckets = list
+            loaded.fulfill()
+        }
+        wait(for: [loaded], timeout: 10)
+        return buckets
+    }
+    
+    func testHistoryExtendedValue_addsField() throws {
+        let value = HistoryExtendedValue(UsageSample(bandwidth: BandwidthSample(upload: 10, download: 20)), key: "rate", extra: RateSample(upload: 5, download: 10))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        XCTAssertEqual((object["bandwidth"] as? [String: Any])?["download"] as? Int, 20)
+        XCTAssertEqual((object["rate"] as? [String: Any])?["upload"] as? Double, 5)
+    }
+    
+    func testHistoryStatistic_combine() throws {
+        XCTAssertNil(HistoryStatistic.combine([]))
+        let combined = try XCTUnwrap(HistoryStatistic.combine([
+            HistoryStatistic(average: 10, minimum: 2, maximum: 30, count: 3, duration: 30, sum: 300),
+            HistoryStatistic(average: 40, minimum: 1, maximum: 90, count: 1, duration: 10, sum: 400)
+        ]))
+        XCTAssertEqual(combined.average, 17.5, accuracy: 1e-9)
+        XCTAssertEqual(combined.minimum, 1)
+        XCTAssertEqual(combined.maximum, 90)
+        XCTAssertEqual(combined.sum, 700)
+        XCTAssertEqual(combined.duration, 40)
+    }
+    
+    // Network samples older than one day are rolled up into hours; totals, average, min and max speed must stay exact.
+    func testHistorySummary_trafficAcrossRollup() throws {
+        let (db, path) = try self.temporaryDB()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let key = "Test@UsageReader"
+        let start = Date(timeIntervalSince1970: (floor(Date().timeIntervalSince1970 / 3600) - 30) * 3600)
+        
+        var at = start
+        var total: (upload: Double, download: Double) = (0, 0)
+        var rates: (upload: [Double], download: [Double]) = ([], [])
+        var i = 0
+        // Irregular readings of 1-3s, as a late reading must not distort the per second extremes.
+        while at < start.addingTimeInterval(2 * 3600) {
+            let duration = TimeInterval(1 + i % 3)
+            at = at.addingTimeInterval(duration)
+            let upload = Int64((i * 7_919) % 50_000)
+            let download = Int64(100_000 + (i * 104_729) % 900_000)
+            total.upload += Double(upload)
+            total.download += Double(download)
+            rates.upload.append(Double(upload) / duration)
+            rates.download.append(Double(download) / duration)
+            let value = HistoryExtendedValue(UsageSample(bandwidth: BandwidthSample(upload: upload, download: download)), key: "rate",
+                                             extra: RateSample(upload: Double(upload) / duration, download: Double(download) / duration))
+            db.recordHistory(key: key, value: value, at: at, duration: duration)
+            i += 1
+        }
+        db.flush()
+        db.historyRetentionChanged()
+        db.flush()
+        
+        let buckets = self.loadAll(db, key: key, from: start, to: at, interval: 3600)
+        XCTAssertEqual(buckets.count, 2)
+        let upload = HistorySummary.traffic(buckets, amount: "/field:bandwidth/field:upload", rate: "/field:rate/field:upload")
+        let download = HistorySummary.traffic(buckets, amount: "/field:bandwidth/field:download", rate: "/field:rate/field:download")
+        let duration = at.timeIntervalSince(start)
+        
+        XCTAssertEqual(try XCTUnwrap(upload.total), total.upload, accuracy: 1e-3)
+        XCTAssertEqual(try XCTUnwrap(download.total), total.download, accuracy: 1e-3)
+        XCTAssertEqual(try XCTUnwrap(upload.duration), duration, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(upload.average), total.upload / duration, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(download.average), total.download / duration, accuracy: 1e-6)
+        XCTAssertEqual(upload.minimum, rates.upload.min())
+        XCTAssertEqual(upload.maximum, rates.upload.max())
+        XCTAssertEqual(download.minimum, rates.download.min())
+        XCTAssertEqual(download.maximum, rates.download.max())
+    }
+    
+    func testHistorySummary_emptyRange() throws {
+        let traffic = HistorySummary.traffic([], amount: "/field:a", rate: "/field:b")
+        XCTAssertNil(traffic.total)
+        XCTAssertNil(traffic.average)
+        XCTAssertNil(traffic.minimum)
+        XCTAssertNil(traffic.maximum)
+        XCTAssertNil(HistorySummary.statistic([], path: "/field:online"))
+    }
+    
+    // Connectivity: uptime is the share of time online, latency only counts the time online.
+    func testHistorySummary_connectivityAcrossRollup() throws {
+        let (db, path) = try self.temporaryDB()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let key = "Test@ConnectivityReader"
+        let start = Date(timeIntervalSince1970: (floor(Date().timeIntervalSince1970 / 3600) - 30) * 3600)
+        
+        var at = start
+        var onlineTime: TimeInterval = 0
+        var latencyTime: Double = 0
+        var latencies: [Double] = []
+        var i = 0
+        while at < start.addingTimeInterval(2 * 3600) {
+            at = at.addingTimeInterval(2)
+            // Offline for 10 minutes of the first hour.
+            let offline = at > start.addingTimeInterval(600) && at <= start.addingTimeInterval(1200)
+            let latency = 10 + Double(i % 50)
+            if !offline {
+                onlineTime += 2
+                latencyTime += latency * 2
+                latencies.append(latency)
+            }
+            db.recordHistory(key: key, value: ConnectivitySample(online: offline ? 0 : 1, latency: offline ? nil : latency), at: at, duration: 2)
+            i += 1
+        }
+        db.flush()
+        db.historyRetentionChanged()
+        db.flush()
+        
+        let buckets = self.loadAll(db, key: key, from: start, to: at, interval: 3600)
+        XCTAssertEqual(buckets.count, 2)
+        let online = try XCTUnwrap(HistorySummary.statistic(buckets, path: "/field:online"))
+        let latency = try XCTUnwrap(HistorySummary.statistic(buckets, path: "/field:latency"))
+        XCTAssertEqual(online.average, onlineTime / at.timeIntervalSince(start), accuracy: 1e-9)
+        XCTAssertEqual(latency.average, latencyTime / onlineTime, accuracy: 1e-9)
+        XCTAssertEqual(latency.maximum, latencies.max())
+        XCTAssertEqual(latency.minimum, latencies.min())
+        
+        // Per hour: the first hour was offline for 10 minutes.
+        let hours = buckets.sorted{ $0.timestamp < $1.timestamp }.compactMap{ $0.values["/field:online"]?.average }
+        XCTAssertEqual(hours[0], 50.0 / 60.0, accuracy: 1e-9)
+        XCTAssertEqual(hours[1], 1, accuracy: 1e-9)
+    }
+    
+    func testHistorySummary_groupSlots() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let slots = (0..<10).map{ start.addingTimeInterval(TimeInterval($0) * 3600) }
+        let snapshot = Data("{}".utf8)
+        var buckets: [Date: HistoryBucket] = [:]
+        for (index, slot) in slots.enumerated() where index != 1 && index < 8 {
+            let value = index == 0 ? 0.5 : 1
+            buckets[slot] = HistoryBucket(timestamp: slot, recordedAt: slot, snapshot: snapshot,
+                                          values: ["/field:online": HistoryStatistic(average: value, minimum: 0, maximum: 1, count: 1, duration: 3600)])
+        }
+        let cells = HistorySummary.group(slots, buckets, size: 4, path: "/field:online")
+        XCTAssertEqual(cells.map{ $0.timestamp }, [slots[0], slots[4], slots[8]])
+        // Missing slots are skipped instead of counted as offline.
+        XCTAssertEqual(try XCTUnwrap(cells[0].value).average, 2.5 / 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(cells[1].value).average, 1, accuracy: 1e-9)
+        XCTAssertNil(cells[2].value)
+    }
+    
+    // Buckets recorded before the per second rate was stored estimate it from the mean reading duration.
+    func testHistorySummary_legacyBucketsWithoutRate() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = Data("{}".utf8)
+        let legacy = HistoryBucket(timestamp: start, recordedAt: start, snapshot: snapshot, values: [
+            "/field:bytes": HistoryStatistic(average: 400, minimum: 100, maximum: 1_000, count: 30, duration: 60, sum: 24_000)
+        ])
+        let current = HistoryBucket(timestamp: start.addingTimeInterval(60), recordedAt: start, snapshot: snapshot, values: [
+            "/field:bytes": HistoryStatistic(average: 50, minimum: 10, maximum: 90, count: 60, duration: 60, sum: 3_000),
+            "/field:rate": HistoryStatistic(average: 50, minimum: 10, maximum: 90, count: 60, duration: 60)
+        ])
+        let traffic = HistorySummary.traffic([legacy, current], amount: "/field:bytes", rate: "/field:rate")
+        XCTAssertEqual(traffic.total, 27_000)
+        XCTAssertEqual(try XCTUnwrap(traffic.average), 27_000 / 120, accuracy: 1e-9)
+        XCTAssertEqual(traffic.minimum, 10)
+        XCTAssertEqual(traffic.maximum, 500)
+    }
 }

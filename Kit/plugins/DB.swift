@@ -47,6 +47,20 @@ public struct HistoryStatistic: Codable {
             self.sum = nil
         }
     }
+
+    // Combines statistics of several buckets: the average is weighted by duration, min and max stay true extremes
+    // and the sum stays exact. Returns nil when no bucket has a value.
+    public static func combine(_ list: [HistoryStatistic]) -> HistoryStatistic? {
+        var result: HistoryStatistic? = nil
+        for value in list where value.isValid {
+            if result == nil {
+                result = value
+            } else {
+                result?.merge(value)
+            }
+        }
+        return result
+    }
 }
 
 public struct HistoryBucket: Codable {
@@ -82,6 +96,85 @@ public struct HistoryBucket: Codable {
         if bucket.recordedAt.timeIntervalSinceReferenceDate >= self.recordedAt.timeIntervalSinceReferenceDate {
             self.recordedAt = bucket.recordedAt
             self.snapshot = bucket.snapshot
+        }
+    }
+}
+
+// Encodes a value with one extra field next to its own fields, e.g. a derived rate stored in the history.
+public struct HistoryExtendedValue<Base: Encodable, Extra: Encodable>: Encodable {
+    private struct Key: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    public let base: Base
+    public let key: String
+    public let extra: Extra
+
+    public init(_ base: Base, key: String, extra: Extra) {
+        self.base = base
+        self.key = key
+        self.extra = extra
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try self.base.encode(to: encoder)
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(self.extra, forKey: Key(stringValue: self.key))
+    }
+}
+
+public enum HistorySummary {
+    // All samples of `path` within the buckets combined into one statistic, nil when there are none.
+    public static func statistic(_ buckets: [HistoryBucket], path: String) -> HistoryStatistic? {
+        HistoryStatistic.combine(buckets.compactMap{ $0.values[path] })
+    }
+
+    // Totals and per-second speeds of a transferred amount.
+    // `amount` is the amount transferred per sample, `rate` the same sample divided by its duration.
+    public struct Traffic {
+        // Exact sum of the recorded amounts.
+        public let total: Double?
+        // Total divided by the recorded time of the amount, so gaps without samples do not lower it.
+        public let average: Double?
+        // Slowest and fastest single sample.
+        public let minimum: Double?
+        public let maximum: Double?
+        // Time covered by the recorded samples.
+        public let duration: TimeInterval?
+    }
+
+    public static func traffic(_ buckets: [HistoryBucket], amount: String, rate: String) -> Traffic {
+        // Buckets recorded before the rate was stored only have the amount per reading, their extremes are
+        // divided by the mean reading duration of the bucket.
+        let rates: [HistoryStatistic] = buckets.compactMap { bucket in
+            if let value = bucket.values[rate] {
+                return value
+            }
+            guard let value = bucket.values[amount], value.count > 0 else { return nil }
+            let duration = value.duration / Double(value.count)
+            return HistoryStatistic(average: value.average / duration, minimum: value.minimum / duration,
+                                    maximum: value.maximum / duration, count: value.count, duration: value.duration)
+        }
+        let amount = self.statistic(buckets, path: amount)
+        let rate = HistoryStatistic.combine(rates)
+        let total = amount?.sum
+        var average: Double? = nil
+        if let total, let duration = amount?.duration, duration > 0 {
+            average = total / duration
+        }
+        return Traffic(total: total, average: average, minimum: rate?.minimum, maximum: rate?.maximum, duration: amount?.duration)
+    }
+
+    // Groups consecutive slots into one cell, e.g. hours into days. Missing buckets are skipped,
+    // a cell without any bucket is nil.
+    public static func group(_ slots: [Date], _ buckets: [Date: HistoryBucket], size: Int, path: String) -> [(timestamp: Date, value: HistoryStatistic?)] {
+        let size = max(size, 1)
+        return stride(from: 0, to: slots.count, by: size).map { index in
+            let list = slots[index..<min(index + size, slots.count)].compactMap{ buckets[$0]?.values[path] }
+            return (slots[index], HistoryStatistic.combine(list))
         }
     }
 }

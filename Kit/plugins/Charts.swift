@@ -1687,21 +1687,31 @@ public final class GridChartData {
         self.values.removeFirst()
         self.values.append(DoubleValue(value ? 1 : 0, at: date))
     }
+    
+    // Replaces all cells, e.g. with the share of time online per history period.
+    public func set(_ values: [DoubleValue?]) {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        self.values = values.isEmpty ? [nil] : values
+    }
 }
 
 public class GridChartView: ChartView {
     private let okColor: NSColor = .systemGreen
     private let notOkColor: NSColor = .systemRed
+    private let partialColor: NSColor = .systemOrange
     private let inactiveColor: NSColor = .underPageBackgroundColor.withAlphaComponent(0.4)
     
     private let history: GridChartData
-    private let grid: (rows: Int, columns: Int)
+    // Without a fixed grid, the cells are laid out to fit the view as squarely as possible.
+    private let grid: (rows: Int, columns: Int)?
+    private var toolTipFunc: ((DoubleValue) -> String)? = nil
     
     private let dateFormatter = DateFormatter()
     private var cursor: NSPoint? = nil
     
-    public init(frame: NSRect = .zero, grid: (rows: Int, columns: Int), history: GridChartData? = nil) {
-        self.history = history ?? GridChartData(capacity: grid.rows * grid.columns)
+    public init(frame: NSRect = .zero, grid: (rows: Int, columns: Int)? = nil, history: GridChartData? = nil) {
+        self.history = history ?? GridChartData(capacity: grid.map{ $0.rows * $0.columns } ?? 1)
         self.grid = grid
         super.init(frame: frame, queueLabel: "eu.exelban.Stats.Charts.Grid")
         
@@ -1719,14 +1729,27 @@ public class GridChartView: ChartView {
     }
     
     public override func draw(_ dirtyRect: NSRect) {
-        var grid: (rows: Int, columns: Int) = (0, 0)
+        var fixed: (rows: Int, columns: Int)? = nil
         var values: [DoubleValue?] = []
+        var toolTipFunc: ((DoubleValue) -> String)? = nil
         self.read {
-            grid = self.grid
+            fixed = self.grid
             values = self.history.snapshot()
+            toolTipFunc = self.toolTipFunc
         }
+        guard !values.isEmpty, self.frame.width > 0, self.frame.height > 0 else { return }
         
-        let spacing: CGFloat = 2
+        var grid: (rows: Int, columns: Int)
+        if let fixed {
+            grid = fixed
+        } else {
+            let count = Double(values.count)
+            let columns = max(1, min(Int(count), Int((count * Double(self.frame.height) / Double(self.frame.width)).squareRoot().rounded())))
+            grid = (Int((count / Double(columns)).rounded(.up)), columns)
+        }
+        values += Array(repeating: nil, count: max(0, grid.rows * grid.columns - values.count))
+        
+        let spacing: CGFloat = grid.rows > 60 ? 1 : 2
         let size: CGSize = CGSize(
             width: (self.frame.width - ((CGFloat(grid.rows)-1) * spacing)) / CGFloat(grid.rows),
             height: (self.frame.height - ((CGFloat(grid.columns)-1) * spacing)) / CGFloat(grid.columns)
@@ -1741,7 +1764,7 @@ public class GridChartView: ChartView {
             for _ in 0..<grid.rows {
                 let rect = NSRect(origin: origin, size: size)
                 let box = NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1)
-                (values[i].map { $0.value > 0 ? self.okColor : self.notOkColor } ?? self.inactiveColor).setFill()
+                (values[i].map { $0.value >= 1 ? self.okColor : $0.value > 0 ? (fixed == nil ? self.partialColor : self.okColor) : self.notOkColor } ?? self.inactiveColor).setFill()
                 box.fill()
                 box.close()
                 if let c = cursor, rect.contains(c), let v = values[i] {
@@ -1755,9 +1778,18 @@ public class GridChartView: ChartView {
         }
         
         if let v = hovered, let c = cursor {
-            let text = self.dateFormatter.string(from: v.ts)
+            let text = toolTipFunc?(v) ?? self.dateFormatter.string(from: v.ts)
             drawToolTip(self.bounds, c, value: text)
         }
+    }
+    
+    public func setToolTipFunc(_ newValue: @escaping (DoubleValue) -> String) {
+        self.write { self.toolTipFunc = newValue }
+    }
+    
+    public func setValues(_ values: [DoubleValue?]) {
+        self.history.set(values)
+        self.displayIfVisible()
     }
     
     public func historyUpdated() {

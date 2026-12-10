@@ -593,3 +593,9 @@
 "hour" = "hour";
 "hours" = "hours";
 "min" = "min";
+"Average" = "Average";
+"Average latency" = "Average latency";
+"Maximum latency" = "Maximum latency";
+"Last 10 minutes" = "Last 10 minutes";
+"No data" = "No data";
+"Recorded" = "Recorded %0 of %1";
