@@ -259,6 +259,15 @@ class KitTests: XCTestCase {
         XCTAssertEqual((object["rate"] as? [String: Any])?["upload"] as? Double, 5)
     }
     
+    func testHistoryExtendedValue_nestedFields() throws {
+        let rate = HistoryExtendedValue(UsageSample(bandwidth: BandwidthSample(upload: 10, download: 20)), key: "rate", extra: RateSample(upload: 5, download: 10))
+        let value = HistoryExtendedValue(rate, key: "metered", extra: RateSample(upload: 10, download: 0))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        XCTAssertEqual((object["bandwidth"] as? [String: Any])?["download"] as? Int, 20)
+        XCTAssertEqual((object["rate"] as? [String: Any])?["download"] as? Double, 10)
+        XCTAssertEqual((object["metered"] as? [String: Any])?["upload"] as? Double, 10)
+    }
+    
     func testHistoryStatistic_combine() throws {
         XCTAssertNil(HistoryStatistic.combine([]))
         let combined = try XCTUnwrap(HistoryStatistic.combine([

@@ -269,6 +269,7 @@ internal class Preview: PreviewWrapper {
             self.historyFields["\(direction)/average"] = previewRow(column, title: "\(localizedString("Average")):", value: "—")
             self.historyFields["\(direction)/minimum"] = previewRow(column, title: "\(localizedString("Min")):", value: "—")
             self.historyFields["\(direction)/maximum"] = previewRow(column, title: "\(localizedString("Max")):", value: "—")
+            self.historyFields["\(direction)/metered"] = previewRow(column, title: "\(localizedString("Metered")):", value: "—")
             self.historyLabels["\(direction)/minimum"] = self.label(of: self.historyFields["\(direction)/minimum"])
             self.historyLabels["\(direction)/maximum"] = self.label(of: self.historyFields["\(direction)/maximum"])
             view.addArrangedSubview(column)
@@ -282,6 +283,18 @@ internal class Preview: PreviewWrapper {
         let download = HistorySummary.traffic(buckets, amount: "/field:bandwidth/field:download", rate: "/field:rate/field:download")
         self.lastTraffic = (upload, download)
         self.renderTraffic()
+        // Share of the traffic that went through a metered connection, e.g. a phone hotspot.
+        for (direction, total) in [("upload", upload.total), ("download", download.total)] {
+            let metered = HistorySummary.statistic(buckets, path: "/field:metered/field:\(direction)")?.sum
+            var value = "—"
+            if let metered {
+                value = Units(bytes: Int64(metered.rounded())).getReadableMemory()
+                if let total, total > 0 {
+                    value += " (\(Int((metered / total * 100).rounded()))%)"
+                }
+            }
+            self.historyFields["\(direction)/metered"]?.stringValue = value
+        }
         self.historySection?.setSubtitle(self.coverage(range, duration: [upload.duration, download.duration].compactMap{ $0 }.max()))
     }
     

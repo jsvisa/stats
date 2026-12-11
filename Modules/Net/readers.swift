@@ -14,6 +14,7 @@ import Kit
 import SystemConfiguration
 import CoreWLAN
 import CoreLocation
+import Network
 
 // swiftlint:disable control_statement
 extension CWPHYMode: @retroactive CustomStringConvertible {
@@ -101,6 +102,10 @@ extension CWChannel {
 
 internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationManagerDelegate {
     private var reachability: Reachability = Reachability(start: true)
+    // The path monitor tells whether the system treats the active connection as metered (e.g. a phone hotspot).
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "eu.exelban.NetworkPathMonitor")
+    private var _meteredPath: (interface: String, metered: Bool)? = nil
     private let variablesQueue = DispatchQueue(label: "eu.exelban.NetworkUsageReader")
     private var _usage: Network_Usage = Network_Usage()
     public var usage: Network_Usage {
@@ -219,9 +224,15 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     // Bandwidth is the amount transferred during one reading, the history also keeps it per second,
     // so the slowest and fastest speeds stay true when the update interval changes or a reading is late.
     override func historyValue(_ value: Network_Usage, duration: TimeInterval) -> any Encodable {
-        HistoryExtendedValue(value, key: "rate", extra: Network_Rate(
+        let rate = HistoryExtendedValue(value, key: "rate", extra: Network_Rate(
             upload: Double(value.bandwidth.upload) / duration,
             download: Double(value.bandwidth.download) / duration
+        ))
+        // Metered traffic is stored as its own amount, so its total stays exact when the connection changes.
+        let metered = value.metered == true
+        return HistoryExtendedValue(rate, key: "metered", extra: Network_Metered(
+            upload: metered ? Double(value.bandwidth.upload) : 0,
+            download: metered ? Double(value.bandwidth.download) : 0
         ))
     }
     
@@ -247,6 +258,13 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             }
         }
         
+        self.pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let name = path.availableInterfaces.first?.name ?? ""
+            self.variablesQueue.sync { self._meteredPath = (name, path.isExpensive) }
+        }
+        self.pathMonitor.start(queue: self.pathQueue)
+        
         NotificationCenter.default.addObserver(self, selector: #selector(self.refreshPublicIP), name: .refreshPublicIP, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.resetTotalNetworkUsage), name: .resetTotalNetworkUsage, object: nil)
         
@@ -267,6 +285,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     public override func terminate() {
+        self.pathMonitor.cancel()
         self.resetWiFiDetails()
         self.reachability.stop()
         self.reachability.reachable = {}
@@ -347,6 +366,12 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
             }
             self._usage.bandwidth = delta
             self._usage.status = reachable
+            // Only the monitored interface counts: the path describes the primary route, which may be another one.
+            if let path = self._meteredPath, path.interface == interfaceID {
+                self._usage.metered = path.metered
+            } else {
+                self._usage.metered = nil
+            }
             return self._usage
         }
         self.callback(usage)
