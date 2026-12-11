@@ -88,6 +88,8 @@ public struct Network_Usage: Codable, RemoteType {
     var interface: Network_interface? = nil
     var connectionType: Network_t? = nil
     var status: Bool = false
+    // The system marks the connection as metered, e.g. a phone hotspot (nil when unknown).
+    var metered: Bool? = nil
     
     var wifiDetails: Network_wifi = Network_wifi()
     var wifiLocationAuthorization: WiFiLocationAuthorization?
@@ -102,6 +104,7 @@ public struct Network_Usage: Codable, RemoteType {
         
         self.interface = nil
         self.connectionType = nil
+        self.metered = nil
         
         self.wifiDetails.reset()
     }
@@ -111,6 +114,12 @@ public struct Network_Usage: Codable, RemoteType {
         let string = "1,\(self.interface?.BSDName ?? ""),1,\(self.bandwidth.download),\(self.bandwidth.upload),\(addr)$"
         return string
     }
+}
+
+// Traffic of one reading that went through a metered connection (zero otherwise), stored in the history.
+public struct Network_Metered: Codable {
+    var upload: Double
+    var download: Double
 }
 
 public struct Network_Connectivity: Codable {
