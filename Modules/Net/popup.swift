@@ -63,6 +63,11 @@ internal class Popup: PopupWrapper {
     private var processesView: NSView? = nil
     private var processes: ProcessesView? = nil
     
+    private var appsView: NSView? = nil
+    private var appRows: [AppUsageRow] = []
+    private let appUsageCache = PopupCache<[Network_App]>()
+    private let appUsageRows: Int = 10
+    
     private var chart: NetworkChartView? = nil
     private var reverseOrderState: Bool = false
     private var chartHistory: Int = 180
@@ -76,6 +81,10 @@ internal class Popup: PopupWrapper {
     
     private let usageCache = PopupCache<Network_Usage>()
     private let connectivityCache = PopupCache<Network_Connectivity?>()
+    
+    private var appUsageState: Bool {
+        Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: false)
+    }
     
     private var latency: [Double] = []
     private var jitter: [Double] = []
@@ -144,6 +153,9 @@ internal class Popup: PopupWrapper {
         self.addArrangedSubview(self.initInterface())
         self.addArrangedSubview(self.initAddress())
         self.addArrangedSubview(self.initProcesses())
+        if self.appUsageState {
+            self.addArrangedSubview(self.initAppUsage())
+        }
         
         if !self.publicIPState {
             self.addressView?.removeFromSuperview()
@@ -186,6 +198,8 @@ internal class Popup: PopupWrapper {
         self.publicIPv6View = nil
         self.processesView = nil
         self.processes = nil
+        self.appsView = nil
+        self.appRows = []
         self.chart = nil
         self.connectivityChart = nil
         self.locationPermissionButton = nil
@@ -195,6 +209,7 @@ internal class Popup: PopupWrapper {
         self.replay(self.processesCache, render: self.renderProcesses)
         self.replay(self.usageCache, render: self.renderUsage)
         self.replay(self.connectivityCache, render: self.renderConnectivity)
+        self.replay(self.appUsageCache, render: self.renderAppUsage)
     }
     
     public override func disappear() {
@@ -436,6 +451,39 @@ internal class Popup: PopupWrapper {
         self.processes = container
         view.addSubview(separator)
         view.addSubview(container)
+        return view
+    }
+    
+    private func initAppUsage() -> NSView {
+        let rows = CGFloat(self.appUsageRows)
+        let headerHeight: CGFloat = 16
+        let height = Constants.Popup.separatorHeight + headerHeight + rows * 22
+        let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: height))
+        view.heightAnchor.constraint(equalToConstant: height).isActive = true
+        self.appsView = view
+        
+        let separator = separatorView(localizedString("App usage"), origin: NSPoint(x: 0, y: height - Constants.Popup.separatorHeight), width: self.frame.width)
+        let container: NSStackView = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 0
+        container.translatesAutoresizingMaskIntoConstraints = false
+        
+        container.addArrangedSubview(AppUsageRow.header(width: self.frame.width, downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        self.appRows = []
+        for _ in 0..<self.appUsageRows {
+            let row = AppUsageRow(width: self.frame.width)
+            self.appRows.append(row)
+            container.addArrangedSubview(row)
+        }
+        
+        view.addSubview(separator)
+        view.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: view.topAnchor, constant: Constants.Popup.separatorHeight),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
         return view
     }
     
@@ -718,6 +766,36 @@ internal class Popup: PopupWrapper {
         self.apply(list, to: self.processesCache, render: self.renderProcesses)
     }
     
+    public func appUsageCallback(_ value: [Network_App]) {
+        self.apply(value, to: self.appUsageCache, render: self.renderAppUsage)
+    }
+    
+    // Rebuilds the app usage section after the setting was toggled in the settings window.
+    public func appUsageUpdated() {
+        DispatchQueue.main.async(execute: {
+            guard self.contentLoaded else { return }
+            self.appsView?.removeFromSuperview()
+            self.appsView = nil
+            self.appRows = []
+            if self.appUsageState {
+                self.addArrangedSubview(self.initAppUsage())
+            }
+            self.appUsageCache.initialized = false
+            self.resizeToFitContent()
+        })
+    }
+    
+    private func renderAppUsage(_ list: [Network_App]) {
+        guard !self.appRows.isEmpty else { return }
+        for (i, row) in self.appRows.enumerated() {
+            guard i < list.count else {
+                row.clear()
+                continue
+            }
+            row.set(list[i])
+        }
+    }
+    
     private func renderProcesses(_ list: [Network_Process]) {
         if list.count != self.processes?.count { self.processes?.clear() }
         
@@ -991,5 +1069,99 @@ private class BandwidthRow: NSView {
         self.iconTile.layer?.backgroundColor = color.withAlphaComponent(0.1).cgColor
         self.valueView.textColor = color
         self.unitView.textColor = color
+    }
+}
+
+// One row of the App usage section: the app icon and name, and the cumulative transferred amounts.
+private final class AppUsageRow: NSStackView {
+    static let valueWidth: CGFloat = 78
+    static let rowHeight: CGFloat = 22
+    
+    private let iconView: NSImageView = NSImageView()
+    private let labelView: LabelField = {
+        let view = LabelField()
+        view.cell?.truncatesLastVisibleLine = true
+        view.lineBreakMode = .byTruncatingTail
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return view
+    }()
+    private let downloadField: ValueField = ValueField()
+    private let uploadField: ValueField = ValueField()
+    
+    init(width: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: AppUsageRow.rowHeight))
+        self.orientation = .horizontal
+        self.alignment = .centerY
+        self.distribution = .fill
+        self.spacing = 4
+        
+        self.iconView.translatesAutoresizingMaskIntoConstraints = false
+        self.iconView.imageScaling = .scaleProportionallyDown
+        
+        self.addArrangedSubview(self.iconView)
+        self.addArrangedSubview(self.labelView)
+        self.addArrangedSubview(self.downloadField)
+        self.addArrangedSubview(self.uploadField)
+        
+        self.heightAnchor.constraint(equalToConstant: AppUsageRow.rowHeight).isActive = true
+        self.widthAnchor.constraint(equalToConstant: width).isActive = true
+        self.iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        self.iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        self.downloadField.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
+        self.uploadField.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    func set(_ app: Network_App) {
+        self.iconView.image = ProcessIconCache.shared.icon(for: app.pid)
+        self.labelView.stringValue = app.name
+        self.downloadField.stringValue = Units(bytes: app.download).getReadableMemory()
+        self.uploadField.stringValue = Units(bytes: app.upload).getReadableMemory()
+        
+        var tooltip = "\(localizedString("Downloading")): \(self.downloadField.stringValue)\n\(localizedString("Uploading")): \(self.uploadField.stringValue)"
+        if app.meteredDownload != 0 || app.meteredUpload != 0 {
+            let metered = Units(bytes: app.meteredDownload + app.meteredUpload).getReadableMemory()
+            tooltip += "\n\(localizedString("Metered")): \(metered)"
+        }
+        self.toolTip = tooltip
+    }
+    
+    func clear() {
+        self.iconView.image = nil
+        self.labelView.stringValue = ""
+        self.downloadField.stringValue = ""
+        self.uploadField.stringValue = ""
+        self.toolTip = nil
+    }
+    
+    static func header(width: CGFloat, downloadColor: NSColor, uploadColor: NSColor) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 4
+        
+        let spacer = NSView()
+        let download = LabelField(localizedString("Downloading"), size: 10)
+        download.alignment = .right
+        download.textColor = downloadColor
+        let upload = LabelField(localizedString("Uploading"), size: 10)
+        upload.alignment = .right
+        upload.textColor = uploadColor
+        
+        row.addArrangedSubview(spacer)
+        row.addArrangedSubview(download)
+        row.addArrangedSubview(upload)
+        
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        row.widthAnchor.constraint(equalToConstant: width).isActive = true
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        download.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
+        upload.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
+        return row
     }
 }

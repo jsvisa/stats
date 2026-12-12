@@ -71,6 +71,8 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private var connectivityMode: ConnectivityReader.ConnectivityMode = .icmp
     private var publicIPState: Bool = true
     private var publicIPRefreshInterval: String = "never"
+    private var appUsageState: Bool = false
+    private var appUsageReset: String = AppUpdateInterval.oncePerDay.rawValue
     private var baseValue: String = "byte"
     private var speedUnitValue: String = NetworkSpeedUnitAuto
     private var textValue: String = "$addr.public - $status"
@@ -81,10 +83,12 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     public var connectivityHostCallback: ((_ newState: Bool) -> Void) = { _ in }
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
     public var publicIPRefreshIntervalCallback: (() -> Void) = {}
+    public var appUsageStateCallback: (() -> Void) = {}
     
     private let title: String
     private var section: PreferencesSection? = nil
     private var widgetThresholdSection: PreferencesSection? = nil
+    private var appUsageSection: PreferencesSection? = nil
     private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
     private var list: [Network_interface] = []
@@ -113,6 +117,8 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.connectivityMode = ConnectivityReader.ConnectivityMode(rawValue: Store.shared.string(key: "\(self.title)_connectivityMode", defaultValue: "icmp")) ?? .icmp
         self.publicIPState = Store.shared.bool(key: "\(self.title)_publicIP", defaultValue: self.publicIPState)
         self.publicIPRefreshInterval = Store.shared.string(key: "\(self.title)_publicIPRefreshInterval", defaultValue: self.publicIPRefreshInterval)
+        self.appUsageState = Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: self.appUsageState)
+        self.appUsageReset = Store.shared.string(key: "\(self.title)_appUsageReset", defaultValue: self.appUsageReset)
         self.baseValue = Store.shared.string(key: "\(self.title)_base", defaultValue: self.baseValue)
         self.speedUnitValue = networkSpeedUnit(from: Store.shared.string(key: "\(self.title)_speedUnit", defaultValue: self.speedUnitValue)).key
         self.textValue = Store.shared.string(key: "\(self.title)_textWidgetValue", defaultValue: self.textValue)
@@ -226,6 +232,20 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.addArrangedSubview(self.widgetThresholdSection!)
         self.widgetThresholdSection?.setRowVisibility(1, newState: self.widgetActivationThresholdState)
         
+        self.appUsageSection = PreferencesSection([
+            PreferencesRow(localizedString("Per-app usage"), component: self.switchView(
+                action: #selector(self.toggleAppUsage),
+                state: self.appUsageState
+            )),
+            PreferencesRow(localizedString("Reset app usage"), component: self.selectView(
+                action: #selector(self.changeAppUsageReset),
+                items: AppUpdateIntervals.filter({ $0.key != "Silent" && $0.key != "At start" }),
+                selected: self.appUsageReset
+            ))
+        ])
+        self.addArrangedSubview(self.appUsageSection!)
+        self.appUsageSection?.setRowVisibility(1, newState: self.appUsageState)
+        
         var connectivityHost = self.connectivityICMPHost
         if self.connectivityMode == .http {
             connectivityHost = self.connectivityHTTPHost
@@ -312,6 +332,18 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         Store.shared.set(key: "\(self.title)_usageReset", value: key)
         Store.shared.remove("\(self.title)_usageReset_next")
         self.usageResetCallback()
+    }
+    @objc private func toggleAppUsage(_ sender: NSControl) {
+        self.appUsageState = controlState(sender)
+        Store.shared.set(key: "\(self.title)_appUsage", value: self.appUsageState)
+        self.appUsageSection?.setRowVisibility(1, newState: self.appUsageState)
+        self.appUsageStateCallback()
+    }
+    @objc private func changeAppUsageReset(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        self.appUsageReset = key
+        Store.shared.set(key: "\(self.title)_appUsageReset", value: key)
+        Store.shared.remove("\(self.title)_appUsageReset_next")
     }
     @objc func toggleVPNMode(_ sender: NSControl) {
         self.VPNModeState = controlState(sender)

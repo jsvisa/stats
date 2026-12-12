@@ -159,6 +159,23 @@ public struct Network_Process: Codable, Process_p {
     }
 }
 
+// Cumulative traffic of one app (its processes grouped) since the last reset, tracked in the
+// background even when no view is open.
+public struct Network_App: Codable {
+    var identifier: String = "" // bundle identifier, or the executable name when the process has no bundle
+    var name: String = ""
+    var pid: Int = 0 // a live representative process, used for the icon
+    var download: Int64 = 0
+    var upload: Int64 = 0
+    // The part of the totals that went through a metered connection, e.g. a phone hotspot.
+    var meteredDownload: Int64 = 0
+    var meteredUpload: Int64 = 0
+    
+    var total: Int64 {
+        self.download + self.upload
+    }
+}
+
 public class Network: Module {
     private let popupView: Popup
     private let settingsView: Settings
@@ -169,6 +186,7 @@ public class Network: Module {
     private var usageReader: UsageReader? = nil
     private var processReader: ProcessReader? = nil
     private var connectivityReader: ConnectivityReader? = nil
+    private var appUsageReader: AppUsageReader? = nil
     
     private let ipUpdater = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.Network.IP")
     
@@ -226,6 +244,10 @@ public class Network: Module {
         self.connectivityReader = ConnectivityReader(.network, history: true) { [weak self] value in
             self?.connectivityCallback(value)
         }
+        self.appUsageReader = AppUsageReader(.network) { [weak self] value in
+            guard let self, let value else { return }
+            self.popupView.appUsageCallback(value)
+        }
         
         self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
             guard let self else { return }
@@ -256,8 +278,15 @@ public class Network: Module {
         self.settingsView.publicIPRefreshIntervalCallback = { [weak self] in
             self?.setIPUpdater()
         }
+        self.settingsView.appUsageStateCallback = { [weak self] in
+            guard let self else { return }
+            self.popupView.appUsageUpdated()
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.appUsageReader?.read()
+            }
+        }
         
-        self.setReaders([self.usageReader, self.processReader, self.connectivityReader])
+        self.setReaders([self.usageReader, self.processReader, self.connectivityReader, self.appUsageReader])
         
         self.setIPUpdater()
         self.setUsageReset()

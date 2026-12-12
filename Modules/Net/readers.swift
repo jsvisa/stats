@@ -996,6 +996,226 @@ public class ProcessReader: Reader<[Network_Process]> {
     }
 }
 
+// Groups the traffic of all processes of one app into cumulative per-app totals, split into the
+// metered part. Unlike `ProcessReader` it samples in the background at a low rate and does not
+// need an open view, so the totals survive popup cycles and app relaunches.
+public class AppUsageReader: Reader<[Network_App]> {
+    private let title: String = "Network"
+    private let readLock = NSLock()
+    private let variablesQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageReader")
+    // Cumulative byte counters each seen pid had at its last sample, so a tick adds only the delta.
+    // nettop counters are per process lifetime: a new pid starts from a fresh baseline, and a
+    // process that exited is dropped so its counters cannot leak into a reused pid.
+    private var baselines: [Int: Bandwidth] = [:]
+    private var apps: [String: Network_App] = [:]
+    
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsagePath")
+    private var _metered: Bool = false
+    private var metered: Bool {
+        self.variablesQueue.sync { self._metered }
+    }
+    
+    private var state: Bool {
+        Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: false)
+    }
+    private var usageResetInterval: AppUpdateInterval? {
+        AppUpdateInterval(rawValue: Store.shared.string(key: "\(self.title)_appUsageReset", defaultValue: AppUpdateInterval.oncePerDay.rawValue))
+    }
+    private var nextUsageResetDate: Date? {
+        get {
+            let ts = Store.shared.int(key: "\(self.title)_appUsageReset_next", defaultValue: 0)
+            return ts == 0 ? nil : Date(timeIntervalSince1970: TimeInterval(ts))
+        }
+        set {
+            if let newValue {
+                Store.shared.set(key: "\(self.title)_appUsageReset_next", value: Int(newValue.timeIntervalSince1970))
+            } else {
+                Store.shared.remove("\(self.title)_appUsageReset_next")
+            }
+        }
+    }
+    
+    public override func setup() {
+        // The module start applies the shared Network update interval (1s); running nettop at that
+        // rate would be too heavy, so a fixed low rate is set here and wins once non-nil
+        // (`initStoreValues` only fills a nil interval).
+        self.interval = Double(Store.shared.int(key: "\(self.title)_appUsageInterval", defaultValue: 30))
+        
+        if let list = self.value {
+            self.variablesQueue.sync {
+                list.forEach { self.apps[$0.identifier] = $0 }
+            }
+        }
+        
+        self.pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.variablesQueue.sync { self._metered = path.isExpensive }
+        }
+        self.pathMonitor.start(queue: self.pathQueue)
+    }
+    
+    public override func terminate() {
+        self.pathMonitor.cancel()
+    }
+    
+    public override func read() {
+        guard self.readLock.try() else { return }
+        defer { self.readLock.unlock() }
+        
+        guard self.state else {
+            self.clear(dropBaselines: true)
+            return
+        }
+        
+        guard let output = process(
+            path: "/usr/bin/nettop",
+            arguments: ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
+            environment: [
+                "NSUnbufferedIO": "YES",
+                "LC_ALL": "en_US.UTF-8"
+            ],
+            timeout: 5
+        ) else { return }
+        
+        let metered = self.metered
+        var samples: [(pid: Int, name: String, identifier: String, download: Int64, upload: Int64)] = []
+        var firstLine = false
+        output.enumerateLines { (line, _) in
+            if !firstLine {
+                firstLine = true
+                return
+            }
+            
+            let parsedLine = line.split(separator: ",")
+            guard parsedLine.count >= 3,
+                  let download = Int64(parsedLine[1]), download >= 0,
+                  let upload = Int64(parsedLine[2]), upload >= 0 else { return }
+            
+            let nameArray = parsedLine[0].split(separator: ".")
+            guard let pid = nameArray.last.flatMap({ Int($0) }), pid != 0 else { return } // pid 0 is the kernel
+            let processName = nameArray.dropLast().joined(separator: ".")
+            guard !processName.isEmpty else { return }
+            
+            var identifier = processName
+            var name = processName
+            if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+                identifier = app.bundleIdentifier ?? identifier
+                name = app.localizedName ?? name
+            } else if let bundle = self.bundleInfo(for: pid) {
+                // Helper processes are not running applications; count them toward their app bundle.
+                identifier = bundle.identifier
+                name = bundle.name
+            }
+            
+            samples.append((pid, name, identifier, download, upload))
+        }
+        
+        self.checkUsageReset()
+        let list = self.variablesQueue.sync { () -> [Network_App] in
+            var seen: Set<Int> = []
+            for sample in samples {
+                seen.insert(sample.pid)
+                guard let baseline = self.baselines[sample.pid] else {
+                    // First sight of the process: its counters cover its whole lifetime, store them without counting.
+                    self.baselines[sample.pid] = Bandwidth(upload: sample.upload, download: sample.download)
+                    continue
+                }
+                self.baselines[sample.pid] = Bandwidth(upload: sample.upload, download: sample.download)
+                
+                let download = max(0, sample.download - baseline.download)
+                let upload = max(0, sample.upload - baseline.upload)
+                guard download != 0 || upload != 0 else { continue }
+                
+                var app = self.apps[sample.identifier] ?? Network_App(identifier: sample.identifier, name: sample.name, pid: sample.pid)
+                app.name = sample.name
+                app.pid = sample.pid
+                app.download += download
+                app.upload += upload
+                if metered {
+                    app.meteredDownload += download
+                    app.meteredUpload += upload
+                }
+                self.apps[sample.identifier] = app
+            }
+            self.baselines = self.baselines.filter{ seen.contains($0.key) }
+            return self.apps.values.sorted{ $0.total > $1.total }
+        }
+        self.callback(list)
+    }
+    
+    // Resolves the app bundle a process was launched from, so helpers count toward their app.
+    private func bundleInfo(for pid: Int) -> (identifier: String, name: String)? {
+        var pathBuf = [CChar](repeating: 0, count: 4096) // PROC_PIDPATHINFO_MAXSIZE
+        guard proc_pidpath(Int32(clamping: pid), &pathBuf, UInt32(pathBuf.count)) > 0 else { return nil }
+        let path = String(cString: pathBuf)
+        guard let range = path.range(of: ".app/", options: .backwards) else { return nil }
+        let bundlePath = String(path[..<range.upperBound].dropLast(1))
+        guard let bundle = Bundle(path: bundlePath) else { return nil }
+        let name = (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? URL(fileURLWithPath: bundlePath).lastPathComponent
+        return (bundle.bundleIdentifier ?? bundlePath, name)
+    }
+    
+    // Zeros the totals; the baselines are kept unless tracking was disabled, so the next tick adds
+    // only traffic that happened after the reset.
+    private func clear(dropBaselines: Bool) {
+        let list = self.variablesQueue.sync { () -> [Network_App] in
+            guard !self.apps.isEmpty else { return [] }
+            if dropBaselines {
+                self.baselines = [:]
+            }
+            var apps = self.apps
+            var list: [Network_App] = []
+            for (identifier, app) in apps {
+                var app = app
+                app.download = 0
+                app.upload = 0
+                app.meteredDownload = 0
+                app.meteredUpload = 0
+                apps[identifier] = app
+                list.append(app)
+            }
+            self.apps = apps
+            return list.sorted{ $0.total > $1.total }
+        }
+        guard !list.isEmpty else { return }
+        self.save(list)
+    }
+    
+    private func checkUsageReset() {
+        switch self.usageResetInterval {
+        case .oncePerDay, .oncePerWeek, .oncePerMonth: break
+        default: return
+        }
+        
+        guard let next = self.nextUsageResetDate else {
+            self.nextUsageResetDate = self.nextUsageReset(after: Date())
+            return
+        }
+        
+        if Date().timeIntervalSinceReferenceDate >= next.timeIntervalSinceReferenceDate {
+            self.clear(dropBaselines: false)
+            self.nextUsageResetDate = self.nextUsageReset(after: Date())
+        }
+    }
+    
+    private func nextUsageReset(after date: Date) -> Date? {
+        let cal = Calendar.current
+        switch self.usageResetInterval {
+        case .oncePerDay:
+            return cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: date))
+        case .oncePerWeek:
+            guard let start = cal.dateInterval(of: .weekOfYear, for: date)?.start else { return nil }
+            return cal.date(byAdding: .weekOfYear, value: 1, to: start)
+        case .oncePerMonth:
+            guard let start = cal.dateInterval(of: .month, for: date)?.start else { return nil }
+            return cal.date(byAdding: .month, value: 1, to: start)
+        default:
+            return nil
+        }
+    }
+}
+
 internal class ConnectivityReaderWrapper {
     weak var reader: ConnectivityReader?
     

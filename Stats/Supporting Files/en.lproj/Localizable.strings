@@ -255,6 +255,9 @@
 "Usage history" = "Usage history";
 "Details" = "Details";
 "Top processes" = "Top processes";
+"App usage" = "App usage";
+"Per-app usage" = "Per-app usage";
+"Reset app usage" = "Reset app usage";
 "Pictogram" = "Pictogram";
 "Module" = "Module";
 "Widgets" = "Widgets";
