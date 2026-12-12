@@ -161,8 +161,7 @@ public struct Network_Process: Codable, Process_p {
 
 // Cumulative traffic of one app (its processes grouped) since the last reset, tracked in the
 // background even when no view is open.
-public struct Network_App: Codable {
-    var identifier: String = "" // bundle identifier, or the executable name when the process has no bundle
+public struct Network_App: Codable {    var identifier: String = "" // bundle identifier, or the executable name when the process has no bundle
     var name: String = ""
     var pid: Int = 0 // a live representative process, used as the icon fallback
     // The app bundle or executable path, used by the popup to resolve the app icon.
@@ -195,6 +194,19 @@ extension Network_App {
         self.upload = try container.decodeIfPresent(Int64.self, forKey: .upload) ?? 0
         self.meteredDownload = try container.decodeIfPresent(Int64.self, forKey: .meteredDownload) ?? 0
         self.meteredUpload = try container.decodeIfPresent(Int64.self, forKey: .meteredUpload) ?? 0
+    }
+}
+
+// One sample of the per-app history: the amount the app transferred during the sample. The dict
+// keys (app identifiers) become stable per-app paths in the persistent history.
+public struct AppUsageHistoryDelta: Codable {
+    var d: Int64 = 0
+    var u: Int64 = 0
+    var md: Int64 = 0
+    var mu: Int64 = 0
+
+    var total: Int64 {
+        self.d + self.u
     }
 }
 
@@ -266,7 +278,7 @@ public class Network: Module {
         self.connectivityReader = ConnectivityReader(.network, history: true) { [weak self] value in
             self?.connectivityCallback(value)
         }
-        self.appUsageReader = AppUsageReader(.network) { [weak self] value in
+        self.appUsageReader = AppUsageReader(.network, history: true) { [weak self] value in
             guard let self, let value else { return }
             self.popupView.appUsageCallback(value)
         }

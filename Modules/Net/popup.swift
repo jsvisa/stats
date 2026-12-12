@@ -65,6 +65,8 @@ internal class Popup: PopupWrapper {
     
     private var appsView: NSView? = nil
     private var appRows: [AppUsageRow] = []
+    private var historyRows: [AppUsageRow] = []
+    private var historyRangeView: HistoryRangeView? = nil
     private let appUsageCache = PopupCache<[Network_App]>()
     // Six rows keep the popup below the screen height; the popup is already tall.
     private let appUsageRows: Int = 6
@@ -212,6 +214,8 @@ internal class Popup: PopupWrapper {
         self.processes = nil
         self.appsView = nil
         self.appRows = []
+        self.historyRows = []
+        self.historyRangeView = nil
         self.chart = nil
         self.connectivityChart = nil
         self.locationPermissionButton = nil
@@ -469,32 +473,59 @@ internal class Popup: PopupWrapper {
     private func initAppUsage() -> NSView {
         let rows = CGFloat(self.appUsageRows)
         let headerHeight: CGFloat = 16
-        let height = Constants.Popup.separatorHeight + headerHeight + rows * 22
+        let controlHeight: CGFloat = 20
+        let height = Constants.Popup.separatorHeight + controlHeight + headerHeight + rows * 22
         let view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: height))
         view.heightAnchor.constraint(equalToConstant: height).isActive = true
         self.appsView = view
         
         let separator = separatorView(localizedString("App usage"), origin: NSPoint(x: 0, y: height - Constants.Popup.separatorHeight), width: self.frame.width)
-        let container: NSStackView = NSStackView()
-        container.orientation = .vertical
-        container.alignment = .leading
-        container.spacing = 0
-        container.translatesAutoresizingMaskIntoConstraints = false
         
-        container.addArrangedSubview(AppUsageRow.header(width: self.frame.width, downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        let liveContainer: NSStackView = NSStackView()
+        liveContainer.orientation = .vertical
+        liveContainer.alignment = .leading
+        liveContainer.spacing = 0
+        liveContainer.addArrangedSubview(AppUsageRow.header(width: self.frame.width, downloadColor: self.downloadColor, uploadColor: self.uploadColor))
         self.appRows = []
         for _ in 0..<self.appUsageRows {
             let row = AppUsageRow(width: self.frame.width)
             self.appRows.append(row)
-            container.addArrangedSubview(row)
+            liveContainer.addArrangedSubview(row)
         }
         
+        let historyContainer: NSStackView = NSStackView()
+        historyContainer.orientation = .vertical
+        historyContainer.alignment = .leading
+        historyContainer.spacing = 0
+        historyContainer.addArrangedSubview(AppUsageRow.header(width: self.frame.width, downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        self.historyRows = []
+        for _ in 0..<self.appUsageRows {
+            let row = AppUsageRow(width: self.frame.width)
+            self.historyRows.append(row)
+            historyContainer.addArrangedSubview(row)
+        }
+        
+        // Live shows the cumulative totals since the reset; the history ranges aggregate the
+        // per-app samples the reader persists.
+        let rangeView = HistoryRangeView(key: "\(self.title)@AppUsageReader", live: liveContainer, history: historyContainer) { _, _, _ in }
+        rangeView.summary = { [weak self] range, buckets in
+            self?.renderAppUsageHistory(range, buckets)
+        }
+        rangeView.translatesAutoresizingMaskIntoConstraints = false
+        
         view.addSubview(separator)
-        view.addSubview(container)
+        // The range control is mounted by the caller (PreferencesSection uses it as an accessory),
+        // so place it on the section header manually.
+        let control = rangeView.control
+        control.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(control)
+        view.addSubview(rangeView)
         NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: view.topAnchor, constant: Constants.Popup.separatorHeight),
-            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            control.topAnchor.constraint(equalTo: view.topAnchor, constant: Constants.Popup.separatorHeight),
+            control.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            rangeView.topAnchor.constraint(equalTo: control.bottomAnchor, constant: 2),
+            rangeView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            rangeView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         return view
     }
@@ -827,6 +858,85 @@ internal class Popup: PopupWrapper {
         for i in filled..<self.appRows.count {
             self.appRows[i].clear()
         }
+    }
+    
+    // Fills the history rows with the per-app totals aggregated over the selected range. The
+    // history stores amounts keyed by identifier, so names and icons come from the known apps.
+    private func renderAppUsageHistory(_ range: HistoryRange, _ buckets: [HistoryBucket]) {
+        guard !self.historyRows.isEmpty else { return }
+        let hidden = self.hiddenApps
+        
+        var known: [String: Network_App] = [:]
+        if let list = self.appUsageCache.value {
+            for app in list {
+                known[app.identifier] = app
+            }
+        }
+        
+        var totals: [String: (download: Double, upload: Double, meteredDownload: Double, meteredUpload: Double)] = [:]
+        for bucket in buckets {
+            for (path, stat) in bucket.values {
+                let segments = path.split(separator: "/").map(String.init)
+                guard segments.count == 2,
+                      let identifier = Self.historyKey(segments[0]),
+                      let field = Self.historyKey(segments[1]) else { continue }
+                guard var entry = totals[identifier] else {
+                    var fresh = (download: 0.0, upload: 0.0, meteredDownload: 0.0, meteredUpload: 0.0)
+                    switch field {
+                    case "d": fresh.download = stat.sum ?? (stat.average * stat.duration)
+                    case "u": fresh.upload = stat.sum ?? (stat.average * stat.duration)
+                    case "md": fresh.meteredDownload = stat.sum ?? (stat.average * stat.duration)
+                    case "mu": fresh.meteredUpload = stat.sum ?? (stat.average * stat.duration)
+                    default: continue
+                    }
+                    totals[identifier] = fresh
+                    continue
+                }
+                let amount = stat.sum ?? (stat.average * stat.duration)
+                switch field {
+                case "d": entry.download += amount
+                case "u": entry.upload += amount
+                case "md": entry.meteredDownload += amount
+                case "mu": entry.meteredUpload += amount
+                default: continue
+                }
+                totals[identifier] = entry
+            }
+        }
+        totals = totals.filter{ !hidden.contains($0.key) }
+        
+        let rows = totals
+            .map{ identifier, entry -> (app: Network_App, total: Double) in
+                let known = known[identifier]
+                let app = Network_App(
+                    identifier: identifier,
+                    name: known?.name ?? identifier,
+                    pid: known?.pid ?? 0,
+                    path: known?.path ?? "",
+                    download: Int64(entry.download.rounded()),
+                    upload: Int64(entry.upload.rounded()),
+                    meteredDownload: Int64(entry.meteredDownload.rounded()),
+                    meteredUpload: Int64(entry.meteredUpload.rounded())
+                )
+                return (app, entry.download + entry.upload)
+            }
+            .sorted{ $0.total > $1.total }
+        
+        for (i, row) in self.historyRows.enumerated() {
+            if i < rows.count {
+                row.set(rows[i].app, hideAction: #selector(self.hideApp(_:)), target: self)
+            } else {
+                row.clear()
+            }
+        }
+    }
+    
+    // History paths look like "/field:<identifier>/field:<field>"; identifiers escape ~ and /.
+    private static func historyKey(_ segment: String) -> String? {
+        guard segment.hasPrefix("field:") else { return nil }
+        return segment.dropFirst(6)
+            .replacingOccurrences(of: "~1", with: "/")
+            .replacingOccurrences(of: "~0", with: "~")
     }
     
     private func renderProcesses(_ list: [Network_Process]) {

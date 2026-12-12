@@ -1011,6 +1011,8 @@ public class AppUsageReader: Reader<[Network_App]> {
     // and a process that exited is dropped so its counters cannot leak into a reused pid.
     private var baselines: [Int: Bandwidth] = [:]
     private var apps: [String: Network_App] = [:]
+    // Per-app amounts transferred during the last consumed round; persisted as the history sample.
+    private var _lastDeltas: [String: AppUsageHistoryDelta] = [:]
     
     // The nettop stream (confined to `streamQueue`): one `sh` child printing CSV rounds on stdout.
     private let streamQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageStream")
@@ -1083,6 +1085,12 @@ public class AppUsageReader: Reader<[Network_App]> {
         }
     }
     
+    // The history sample is the per-app delta of the consumed round, keyed by the app identifier
+    // so every app gets a stable path in the persistent history.
+    public override func historyValue(_ value: [Network_App], duration: TimeInterval) -> any Encodable {
+        self.variablesQueue.sync { self._lastDeltas }
+    }
+    
     public override func read() {
         guard self.state else {
             self.clear(dropBaselines: true)
@@ -1102,6 +1110,7 @@ public class AppUsageReader: Reader<[Network_App]> {
         
         let metered = self.metered
         let list = self.variablesQueue.sync { () -> [Network_App] in
+            var deltas: [String: AppUsageHistoryDelta] = [:]
             for (pid, row) in self.latestRound {
                 guard let baseline = self.baselines[pid] else {
                     // First sight of the process: its counters cover its whole lifetime, store them without counting.
@@ -1127,8 +1136,17 @@ public class AppUsageReader: Reader<[Network_App]> {
                     app.meteredUpload += upload
                 }
                 self.apps[row.identifier] = app
+                
+                let delta = deltas[row.identifier] ?? AppUsageHistoryDelta()
+                deltas[row.identifier] = AppUsageHistoryDelta(
+                    d: delta.d + download,
+                    u: delta.u + upload,
+                    md: delta.md + (metered ? download : 0),
+                    mu: delta.mu + (metered ? upload : 0)
+                )
             }
             self.baselines = self.baselines.filter{ self.latestRound[$0.key] != nil }
+            self._lastDeltas = deltas
             return self.apps.values.sorted{ $0.total > $1.total }
         }
         self.checkUsageReset()
