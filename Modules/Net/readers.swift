@@ -1016,11 +1016,11 @@ public class AppUsageReader: Reader<[Network_App]> {
     private let streamQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageStream")
     private var process: Process? = nil
     private var pipe: Pipe? = nil
-    // Parsed under `variablesQueue`: lines of the round being read and of the last complete one.
+    // Parsed under `variablesQueue`; lines of the round being read and of the last complete one.
     private var lineBuffer = Data()
     private var headerSeen = false
-    private var round: [Int: (name: String, identifier: String, download: Int64, upload: Int64)] = [:]
-    private var latestRound: [Int: (name: String, identifier: String, download: Int64, upload: Int64)] = [:]
+    private var round: [Int: (name: String, identifier: String, download: Int64, upload: Int64, path: String)] = [:]
+    private var latestRound: [Int: (name: String, identifier: String, download: Int64, upload: Int64, path: String)] = [:]
     private var latestRoundAt: Date? = nil
     
     private let pathMonitor = NWPathMonitor()
@@ -1033,7 +1033,8 @@ public class AppUsageReader: Reader<[Network_App]> {
     private static let nettopArguments = "-P -L 1 -n -k 'time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch'"
     
     private var state: Bool {
-        Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: false)
+        let selector = Store.shared.string(key: "\(self.title)_topList", defaultValue: "both")
+        return selector == "both" || selector == "apps"
     }
     private var usageResetInterval: AppUpdateInterval? {
         AppUpdateInterval(rawValue: Store.shared.string(key: "\(self.title)_appUsageReset", defaultValue: AppUpdateInterval.oncePerDay.rawValue))
@@ -1113,9 +1114,12 @@ public class AppUsageReader: Reader<[Network_App]> {
                 let upload = max(0, row.upload - baseline.upload)
                 guard download != 0 || upload != 0 else { continue }
                 
-                var app = self.apps[row.identifier] ?? Network_App(identifier: row.identifier, name: row.name, pid: pid)
+                var app = self.apps[row.identifier] ?? Network_App(identifier: row.identifier, name: row.name, pid: pid, path: row.path)
                 app.name = row.name
                 app.pid = pid
+                if !row.path.isEmpty {
+                    app.path = row.path
+                }
                 app.download += download
                 app.upload += upload
                 if metered {
@@ -1133,9 +1137,19 @@ public class AppUsageReader: Reader<[Network_App]> {
     
     // MARK: - nettop stream
     
-    // Spawns the one long-lived child on the stream queue; a repeat call is a no-op.
+    // Spawns the one long-lived child on the stream queue; a repeat call is a no-op while it runs.
     private func startStream() {
-        guard self.process == nil, self.state else { return }
+        if let process = self.process {
+            guard !process.isRunning else { return }
+            // The child exited while the termination path was missed (e.g. a missed event during a
+            // stall), so clean it up here instead of staying wedged on the stale handle.
+            self.pipe?.fileHandleForReading.readabilityHandler = nil
+            self.pipe = nil
+            self.process = nil
+            NSLog("AppUsageReader: restarting a dead nettop stream")
+            self.resetRound()
+        }
+        guard self.state else { return }
         
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -1147,10 +1161,14 @@ public class AppUsageReader: Reader<[Network_App]> {
         
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard let self, !data.isEmpty else {
+            if data.isEmpty {
                 handle.readabilityHandler = nil
+                self?.streamQueue.async { [weak self] in
+                    self?.streamEnded()
+                }
                 return
             }
+            guard let self else { return }
             self.streamQueue.async { [weak self] in
                 self?.consume(data)
             }
@@ -1164,12 +1182,12 @@ public class AppUsageReader: Reader<[Network_App]> {
         do {
             try process.run()
         } catch {
-            debug("AppUsageReader: failed to start the nettop stream: \(error.localizedDescription)", log: self.log)
+            NSLog("AppUsageReader: failed to start the nettop stream: \(error.localizedDescription)")
             return
         }
         self.process = process
         self.pipe = pipe
-        debug("AppUsageReader: nettop stream started", log: self.log)
+        NSLog("AppUsageReader: nettop stream started")
     }
     
     private func stopStream() {
@@ -1188,6 +1206,7 @@ public class AppUsageReader: Reader<[Network_App]> {
         guard self.state else { return }
         
         debug("AppUsageReader: nettop stream ended, restarting", log: self.log)
+        NSLog("AppUsageReader: nettop stream ended, restarting")
         self.streamQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
             self?.startStream()
         }
@@ -1239,30 +1258,43 @@ public class AppUsageReader: Reader<[Network_App]> {
         let processName = nameArray.dropLast().joined(separator: ".")
         guard !processName.isEmpty else { return }
         
+        // The outermost .app containing the executable wins, so helpers (e.g. Chrome Helper)
+        // count toward their app instead of their own embedded helper bundle.
         var identifier = processName
         var name = processName
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
-            identifier = app.bundleIdentifier ?? identifier
-            name = app.localizedName ?? name
-        } else if let bundle = self.bundleInfo(for: pid) {
-            // Helper processes are not running applications; count them toward their app bundle.
-            identifier = bundle.identifier
-            name = bundle.name
+        var path = ""
+        if let executable = self.executablePath(for: pid) {
+            path = executable
+            if let bundle = self.outerBundle(for: executable) {
+                identifier = bundle.identifier
+                name = bundle.name
+                path = bundle.path
+            } else if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+                identifier = app.bundleIdentifier ?? identifier
+                name = app.localizedName ?? name
+                path = app.bundleURL?.path ?? path
+            }
         }
         
-        self.round[pid] = (name, identifier, download, upload)
+        self.round[pid] = (name, identifier, download, upload, path)
     }
     
-    // Resolves the app bundle a process was launched from, so helpers count toward their app.
-    private func bundleInfo(for pid: Int) -> (identifier: String, name: String)? {
+    // proc_pidpath for one pid.
+    private func executablePath(for pid: Int) -> String? {
         var pathBuf = [CChar](repeating: 0, count: 4096) // PROC_PIDPATHINFO_MAXSIZE
         guard proc_pidpath(Int32(clamping: pid), &pathBuf, UInt32(pathBuf.count)) > 0 else { return nil }
         let path = String(cString: pathBuf)
-        guard let range = path.range(of: ".app/", options: .backwards) else { return nil }
-        let bundlePath = String(path[..<range.upperBound].dropLast(1))
+        return path.isEmpty ? nil : path
+    }
+    
+    // The outermost .app containing `executable`, e.g. the Chrome framework helper resolves
+    // to /Applications/Google Chrome.app.
+    private func outerBundle(for executable: String) -> (identifier: String, name: String, path: String)? {
+        guard let range = executable.range(of: ".app/", options: .caseInsensitive) else { return nil }
+        let bundlePath = String(executable[..<range.lowerBound]) + ".app"
         guard let bundle = Bundle(path: bundlePath) else { return nil }
         let name = (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? URL(fileURLWithPath: bundlePath).lastPathComponent
-        return (bundle.bundleIdentifier ?? bundlePath, name)
+        return (bundle.bundleIdentifier ?? bundlePath, name, bundlePath)
     }
     
     // Zeros the totals; the baselines are kept unless tracking was disabled, so the next tick adds

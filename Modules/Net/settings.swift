@@ -71,7 +71,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private var connectivityMode: ConnectivityReader.ConnectivityMode = .icmp
     private var publicIPState: Bool = true
     private var publicIPRefreshInterval: String = "never"
-    private var appUsageState: Bool = false
+    private var topList: String = "both"
     private var appUsageReset: String = AppUpdateInterval.oncePerDay.rawValue
     private var baseValue: String = "byte"
     private var speedUnitValue: String = NetworkSpeedUnitAuto
@@ -117,7 +117,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.connectivityMode = ConnectivityReader.ConnectivityMode(rawValue: Store.shared.string(key: "\(self.title)_connectivityMode", defaultValue: "icmp")) ?? .icmp
         self.publicIPState = Store.shared.bool(key: "\(self.title)_publicIP", defaultValue: self.publicIPState)
         self.publicIPRefreshInterval = Store.shared.string(key: "\(self.title)_publicIPRefreshInterval", defaultValue: self.publicIPRefreshInterval)
-        self.appUsageState = Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: self.appUsageState)
+        self.topList = Store.shared.string(key: "\(self.title)_topList", defaultValue: self.topList)
         self.appUsageReset = Store.shared.string(key: "\(self.title)_appUsageReset", defaultValue: self.appUsageReset)
         self.baseValue = Store.shared.string(key: "\(self.title)_base", defaultValue: self.baseValue)
         self.speedUnitValue = networkSpeedUnit(from: Store.shared.string(key: "\(self.title)_speedUnit", defaultValue: self.speedUnitValue)).key
@@ -233,18 +233,28 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.widgetThresholdSection?.setRowVisibility(1, newState: self.widgetActivationThresholdState)
         
         self.appUsageSection = PreferencesSection([
-            PreferencesRow(localizedString("Per-app usage"), component: self.switchView(
-                action: #selector(self.toggleAppUsage),
-                state: self.appUsageState
+            PreferencesRow(localizedString("Top lists"), component: self.selectView(
+                action: #selector(self.changeTopList),
+                items: [
+                    KeyValue_t(key: "both", value: "Processes and apps"),
+                    KeyValue_t(key: "processes", value: "Top processes"),
+                    KeyValue_t(key: "apps", value: "Top apps"),
+                    KeyValue_t(key: "off", value: "Off")
+                ],
+                selected: self.topList
             )),
             PreferencesRow(localizedString("Reset app usage"), component: self.selectView(
                 action: #selector(self.changeAppUsageReset),
                 items: AppUpdateIntervals.filter({ $0.key != "Silent" && $0.key != "At start" }),
                 selected: self.appUsageReset
+            )),
+            PreferencesRow(localizedString("Hidden apps"), component: self.buttonView(
+                #selector(self.resetHiddenApps),
+                text: localizedString("Reset")
             ))
         ])
         self.addArrangedSubview(self.appUsageSection!)
-        self.appUsageSection?.setRowVisibility(1, newState: self.appUsageState)
+        self.updateAppUsageSectionVisibility()
         
         var connectivityHost = self.connectivityICMPHost
         if self.connectivityMode == .http {
@@ -333,10 +343,16 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         Store.shared.remove("\(self.title)_usageReset_next")
         self.usageResetCallback()
     }
-    @objc private func toggleAppUsage(_ sender: NSControl) {
-        self.appUsageState = controlState(sender)
-        Store.shared.set(key: "\(self.title)_appUsage", value: self.appUsageState)
-        self.appUsageSection?.setRowVisibility(1, newState: self.appUsageState)
+    @objc private func changeTopList(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        self.topList = key
+        Store.shared.set(key: "\(self.title)_topList", value: key)
+        self.updateAppUsageSectionVisibility()
+        self.appUsageStateCallback()
+    }
+    @objc private func resetHiddenApps(_ sender: NSButton) {
+        Store.shared.set(key: "\(self.title)_appUsageHidden", value: [String]())
+        self.updateAppUsageSectionVisibility()
         self.appUsageStateCallback()
     }
     @objc private func changeAppUsageReset(_ sender: NSMenuItem) {
@@ -344,6 +360,15 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.appUsageReset = key
         Store.shared.set(key: "\(self.title)_appUsageReset", value: key)
         Store.shared.remove("\(self.title)_appUsageReset_next")
+    }
+    
+    // The reset select only makes sense while apps are tracked, and the hidden-apps reset only
+    // while something is actually hidden.
+    private func updateAppUsageSectionVisibility() {
+        let tracking = self.topList == "both" || self.topList == "apps"
+        self.appUsageSection?.setRowVisibility(1, newState: tracking)
+        let hidden = Store.shared.array(key: "\(self.title)_appUsageHidden", defaultValue: []) as? [String] ?? []
+        self.appUsageSection?.setRowVisibility(2, newState: !hidden.isEmpty)
     }
     @objc func toggleVPNMode(_ sender: NSControl) {
         self.VPNModeState = controlState(sender)

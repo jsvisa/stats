@@ -68,6 +68,13 @@ internal class Popup: PopupWrapper {
     private let appUsageCache = PopupCache<[Network_App]>()
     // Six rows keep the popup below the screen height; the popup is already tall.
     private let appUsageRows: Int = 6
+    // Which top lists the popup shows: "both", "processes", "apps" or "off".
+    private var topListMode: String {
+        Store.shared.string(key: "\(self.title)_topList", defaultValue: "both")
+    }
+    private var hiddenApps: Set<String> {
+        Set(Store.shared.array(key: "\(self.title)_appUsageHidden", defaultValue: []) as? [String] ?? [])
+    }
     
     private var chart: NetworkChartView? = nil
     private var reverseOrderState: Bool = false
@@ -84,7 +91,8 @@ internal class Popup: PopupWrapper {
     private let connectivityCache = PopupCache<Network_Connectivity?>()
     
     private var appUsageState: Bool {
-        Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: false)
+        let mode = self.topListMode
+        return mode == "both" || mode == "apps"
     }
     
     private var latency: [Double] = []
@@ -153,8 +161,11 @@ internal class Popup: PopupWrapper {
         self.addArrangedSubview(self.initDetails())
         self.addArrangedSubview(self.initInterface())
         self.addArrangedSubview(self.initAddress())
-        self.addArrangedSubview(self.initProcesses())
-        if self.appUsageState {
+        let mode = self.topListMode
+        if mode != "apps" && mode != "off" {
+            self.addArrangedSubview(self.initProcesses())
+        }
+        if mode == "both" || mode == "apps" {
             self.addArrangedSubview(self.initAppUsage())
         }
         
@@ -771,29 +782,50 @@ internal class Popup: PopupWrapper {
         self.apply(value, to: self.appUsageCache, render: self.renderAppUsage)
     }
     
-    // Rebuilds the app usage section after the setting was toggled in the settings window.
-    public func appUsageUpdated() {
+    // Rebuilds the Top processes and App usage sections after the settings selector changed.
+    public func topListsUpdated() {
         DispatchQueue.main.async(execute: {
             guard self.contentLoaded else { return }
+            self.processesView?.removeFromSuperview()
+            self.processesView = nil
+            self.processes = nil
             self.appsView?.removeFromSuperview()
             self.appsView = nil
             self.appRows = []
-            if self.appUsageState {
+            let mode = self.topListMode
+            if mode != "apps" && mode != "off" {
+                self.addArrangedSubview(self.initProcesses())
+            }
+            if mode == "both" || mode == "apps" {
                 self.addArrangedSubview(self.initAppUsage())
             }
+            self.processesCache.initialized = false
             self.appUsageCache.initialized = false
             self.resizeToFitContent()
         })
     }
     
+    // Hides one app from the App usage list; its totals keep accumulating in the background.
+    @objc private func hideApp(_ sender: NSMenuItem) {
+        guard let identifier = sender.representedObject as? String, !identifier.isEmpty else { return }
+        var hidden = Array(self.hiddenApps)
+        guard !hidden.contains(identifier) else { return }
+        hidden.append(identifier)
+        Store.shared.set(key: "\(self.title)_appUsageHidden", value: hidden)
+        self.appUsageCache.replay(render: self.renderAppUsage)
+    }
+    
     private func renderAppUsage(_ list: [Network_App]) {
         guard !self.appRows.isEmpty else { return }
-        for (i, row) in self.appRows.enumerated() {
-            guard i < list.count else {
-                row.clear()
-                continue
-            }
-            row.set(list[i])
+        let hidden = self.hiddenApps
+        var filled = 0
+        for app in list where !hidden.contains(app.identifier) {
+            guard filled < self.appRows.count else { break }
+            self.appRows[filled].set(app, hideAction: #selector(self.hideApp(_:)), target: self)
+            filled += 1
+        }
+        for i in filled..<self.appRows.count {
+            self.appRows[i].clear()
         }
     }
     
@@ -1078,6 +1110,8 @@ private final class AppUsageRow: NSStackView {
     static let valueWidth: CGFloat = 78
     static let rowHeight: CGFloat = 22
     
+    private static let iconCache = NSCache<NSString, NSImage>()
+    
     private let iconView: NSImageView = NSImageView()
     private let labelView: LabelField = {
         let view = LabelField()
@@ -1116,8 +1150,8 @@ private final class AppUsageRow: NSStackView {
         fatalError("init(coder:) has not been implemented")
     }
     
-    func set(_ app: Network_App) {
-        self.iconView.image = ProcessIconCache.shared.icon(for: app.pid)
+    func set(_ app: Network_App, hideAction: Selector?, target: AnyObject?) {
+        self.iconView.image = self.appIcon(app)
         self.labelView.stringValue = app.name
         self.downloadField.stringValue = Units(bytes: app.download).getReadableMemory()
         self.uploadField.stringValue = Units(bytes: app.upload).getReadableMemory()
@@ -1128,6 +1162,17 @@ private final class AppUsageRow: NSStackView {
             tooltip += "\n\(localizedString("Metered")): \(metered)"
         }
         self.toolTip = tooltip
+        
+        if let hideAction {
+            let menu = NSMenu()
+            let item = NSMenuItem(title: localizedString("Hide"), action: hideAction, keyEquivalent: "")
+            item.representedObject = app.identifier
+            item.target = target
+            menu.addItem(item)
+            self.menu = menu
+        } else {
+            self.menu = nil
+        }
     }
     
     func clear() {
@@ -1136,6 +1181,22 @@ private final class AppUsageRow: NSStackView {
         self.downloadField.stringValue = ""
         self.uploadField.stringValue = ""
         self.toolTip = nil
+        self.menu = nil
+    }
+    
+    // The icon comes from the app bundle path resolved by the reader, so it stays correct even
+    // when the representative process already exited.
+    private func appIcon(_ app: Network_App) -> NSImage {
+        if !app.path.isEmpty {
+            let key = app.path as NSString
+            if let cached = AppUsageRow.iconCache.object(forKey: key) {
+                return cached
+            }
+            let image = NSWorkspace.shared.icon(forFile: app.path)
+            AppUsageRow.iconCache.setObject(image, forKey: key)
+            return image
+        }
+        return ProcessIconCache.shared.icon(for: app.pid)
     }
     
     static func header(width: CGFloat, downloadColor: NSColor, uploadColor: NSColor) -> NSView {
