@@ -1011,10 +1011,11 @@ public class AppUsageReader: Reader<[Network_App]> {
     // and a process that exited is dropped so its counters cannot leak into a reused pid.
     private var baselines: [Int: Bandwidth] = [:]
     private var apps: [String: Network_App] = [:]
-    // Per-app amounts transferred during the last consumed round; persisted as the history sample.
+    // Per-app amounts transferred during the rounds accumulated since the last publish; persisted
+    // as the history sample.
     private var _lastDeltas: [String: AppUsageHistoryDelta] = [:]
-    // When the last consumed round happened, so per-app rates can be derived from the deltas.
-    private var lastTickAt: Date? = nil
+    // Per-app rates of the last consumed round.
+    private var _lastRates: [String: (download: Double, upload: Double)] = [:]
     
     // The nettop stream (confined to `streamQueue`): one `sh` child printing CSV rounds on stdout.
     private let streamQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageStream")
@@ -1026,6 +1027,12 @@ public class AppUsageReader: Reader<[Network_App]> {
     private var round: [Int: (name: String, identifier: String, download: Int64, upload: Int64, path: String)] = [:]
     private var latestRound: [Int: (name: String, identifier: String, download: Int64, upload: Int64, path: String)] = [:]
     private var latestRoundAt: Date? = nil
+    // When the previous complete round happened, so processes born inside the last interval can
+    // be told apart from processes that were already alive when tracking started.
+    private var previousRoundAt: Date? = nil
+    // Birth times as of each completed round; short lived tools (wget, curl) may already be gone
+    // when the reader tick reads the round, so their birth time is captured per round instead.
+    private var birthTimes: [Int: TimeInterval] = [:]
     
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsagePath")
@@ -1087,11 +1094,6 @@ public class AppUsageReader: Reader<[Network_App]> {
         }
     }
     
-    // The history sample is the per-app delta of the consumed round, keyed by the app identifier
-    // so every app gets a stable path in the persistent history.
-    public override func historyValue(_ value: [Network_App], duration: TimeInterval) -> any Encodable {
-        self.variablesQueue.sync { self._lastDeltas }
-    }
     
     public override func read() {
         guard self.state else {
@@ -1102,7 +1104,8 @@ public class AppUsageReader: Reader<[Network_App]> {
             return
         }
         
-        // The stream prints a round every ~11s; a longer silence means the child died, so retry.
+        
+        // The stream folds rounds continuously; this tick only publishes the accumulated state.
         let age = self.latestRoundAt.map{ Date().timeIntervalSince($0) }
         if age == nil || age! > 60 {
             self.streamQueue.async { [weak self] in
@@ -1110,61 +1113,25 @@ public class AppUsageReader: Reader<[Network_App]> {
             }
         }
         
-        let metered = self.metered
-        let now = Date()
-        let elapsed = self.lastTickAt.map{ now.timeIntervalSince($0) } ?? 0
         let list = self.variablesQueue.sync { () -> [Network_App] in
-            var deltas: [String: AppUsageHistoryDelta] = [:]
-            var rates: [String: (download: Double, upload: Double)] = [:]
-            for (pid, row) in self.latestRound {
-                guard let baseline = self.baselines[pid] else {
-                    // First sight of the process: its counters cover its whole lifetime, store them without counting.
-                    self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
-                    continue
-                }
-                self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
-                
-                let download = max(0, row.download - baseline.download)
-                let upload = max(0, row.upload - baseline.upload)
-                guard download != 0 || upload != 0 else { continue }
-                
-                var app = self.apps[row.identifier] ?? Network_App(identifier: row.identifier, name: row.name, pid: pid, path: row.path)
-                app.name = row.name
-                app.pid = pid
-                if !row.path.isEmpty {
-                    app.path = row.path
-                }
-                app.download += download
-                app.upload += upload
-                if metered {
-                    app.meteredDownload += download
-                    app.meteredUpload += upload
-                }
-                self.apps[row.identifier] = app
-                
-                let delta = deltas[row.identifier] ?? AppUsageHistoryDelta()
-                deltas[row.identifier] = AppUsageHistoryDelta(
-                    d: delta.d + download,
-                    u: delta.u + upload,
-                    md: delta.md + (metered ? download : 0),
-                    mu: delta.mu + (metered ? upload : 0)
-                )
-                if elapsed > 0 {
-                    rates[row.identifier] = (Double(download) / elapsed, Double(upload) / elapsed)
-                }
-            }
-            self.baselines = self.baselines.filter{ self.latestRound[$0.key] != nil }
-            self._lastDeltas = deltas
-            for (identifier, value) in self.apps {
-                let rate = rates[identifier]
-                self.apps[identifier]?.rateDownload = rate?.download ?? 0
-                self.apps[identifier]?.rateUpload = rate?.upload ?? 0
+            for (identifier, rate) in self._lastRates {
+                self.apps[identifier]?.rateDownload = rate.download
+                self.apps[identifier]?.rateUpload = rate.upload
             }
             return self.apps.values.sorted{ $0.total > $1.total }
         }
-        self.lastTickAt = now
         self.checkUsageReset()
         self.callback(list)
+    }
+    
+    // The history sample is the per-app delta accumulated since the last publish, keyed by the app
+    // identifier so every app gets a stable path in the persistent history.
+    public override func historyValue(_ value: [Network_App], duration: TimeInterval) -> any Encodable {
+        self.variablesQueue.sync {
+            let sample = self._lastDeltas
+            self._lastDeltas = [:]
+            return sample
+        }
     }
     
     // MARK: - nettop stream
@@ -1264,6 +1231,9 @@ public class AppUsageReader: Reader<[Network_App]> {
                 // Every round starts with the header row, so a header completes the previous round.
                 if line.hasPrefix("bytes_in") || line.hasPrefix(",bytes_in") {
                     if self.headerSeen {
+                        self.captureBirthTimes()
+                        self.accumulateRound()
+                        self.previousRoundAt = self.latestRoundAt
                         self.latestRound = self.round
                         self.latestRoundAt = Date()
                     }
@@ -1273,6 +1243,68 @@ public class AppUsageReader: Reader<[Network_App]> {
                 }
                 self.parse(line)
             }
+        }
+    }
+    
+    // Folds one completed nettop round into the baselines and the per-app totals. Runs per round
+    // instead of per reader tick so short lived processes cannot fall between two samples.
+    private func accumulateRound() {
+        let metered = self._metered
+        let now = Date()
+        let elapsed = self.previousRoundAt.map{ now.timeIntervalSince($0) }
+        var deltas = self._lastDeltas
+        var rates: [String: (download: Double, upload: Double)] = [:]
+        for (pid, row) in self.round {
+            let download: Int64
+            let upload: Int64
+            if let baseline = self.baselines[pid] {
+                self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
+                download = max(0, row.download - baseline.download)
+                upload = max(0, row.upload - baseline.upload)
+            } else if Self.isNewProcess(birth: self.birthTimes[pid], since: self.previousRoundAt) {
+                // First sight of a process born inside the last interval: its whole lifetime is
+                // inside the tracked window, so the full counter is this round's delta. Short
+                // lived tools (wget, curl) are counted this way when a round catches them.
+                self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
+                download = row.download
+                upload = row.upload
+            } else {
+                // First sight of an older process: its counters reach back before tracking, so
+                // only store the baseline and count from the next round.
+                self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
+                continue
+            }
+            guard download != 0 || upload != 0 else { continue }
+            
+            var app = self.apps[row.identifier] ?? Network_App(identifier: row.identifier, name: row.name, pid: pid, path: row.path)
+            app.name = row.name
+            app.pid = pid
+            if !row.path.isEmpty {
+                app.path = row.path
+            }
+            app.download += download
+            app.upload += upload
+            if metered {
+                app.meteredDownload += download
+                app.meteredUpload += upload
+            }
+            self.apps[row.identifier] = app
+            
+            let delta = deltas[row.identifier] ?? AppUsageHistoryDelta()
+            deltas[row.identifier] = AppUsageHistoryDelta(
+                d: delta.d + download,
+                u: delta.u + upload,
+                md: delta.md + (metered ? download : 0),
+                mu: delta.mu + (metered ? upload : 0)
+            )
+            if let elapsed, elapsed > 0 {
+                rates[row.identifier] = (Double(download) / elapsed, Double(upload) / elapsed)
+            }
+        }
+        self.baselines = self.baselines.filter{ self.round[$0.key] != nil }
+        self._lastDeltas = deltas
+        if !rates.isEmpty {
+            self._lastRates = rates
         }
     }
     
@@ -1319,6 +1351,50 @@ public class AppUsageReader: Reader<[Network_App]> {
         return path.isEmpty ? nil : path
     }
     
+    // Merges the current process birth-time table and keeps the entries that matter: processes
+    // alive right now plus the ones seen in the last two rounds.
+    private func captureBirthTimes() {
+        var table = Self.processBirthTimes()
+        let keep = Set(self.round.keys).union(self.latestRound.keys).union(self.baselines.keys)
+        for pid in keep {
+            if let birth = self.birthTimes[pid] {
+                table[pid] = birth
+            }
+        }
+        self.birthTimes = table
+    }
+    
+    // One sysctl snapshot of every process birth time on the system.
+    static func processBirthTimes() -> [Int: TimeInterval] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return [:] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        var actual = size
+        guard sysctl(&mib, 3, &buffer, &actual, nil, 0) == 0 else { return [:] }
+        
+        var result: [Int: TimeInterval] = [:]
+        let count = actual / MemoryLayout<kinfo_proc>.stride
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let typed = raw.bindMemory(to: kinfo_proc.self)
+            for index in 0..<count {
+                let proc = typed[index]
+                let pid = Int(proc.kp_proc.p_pid)
+                result[pid] = TimeInterval(proc.kp_proc.p_starttime.tv_sec) + Double(proc.kp_proc.p_starttime.tv_usec) / 1_000_000
+            }
+        }
+        return result
+    }
+    
+    // A process born inside the last interval was never seen before this round, so its lifetime
+    // counters are entirely new traffic. Returns false on the first round after launch (every
+    // process is new to the tracker then) and when the birth time is unknown.
+    static func isNewProcess(birth: TimeInterval?, since roundAt: Date?) -> Bool {
+        guard let birth, let roundAt else { return false }
+        return birth >= roundAt.timeIntervalSince1970 - 1
+    }
+    
     // The outermost .app containing `executable`, e.g. the Chrome framework helper resolves
     // to /Applications/Google Chrome.app.
     private func outerBundle(for executable: String) -> (identifier: String, name: String, path: String)? {
@@ -1336,6 +1412,8 @@ public class AppUsageReader: Reader<[Network_App]> {
             guard !self.apps.isEmpty else { return [] }
             if dropBaselines {
                 self.baselines = [:]
+                self._lastDeltas = [:]
+                self._lastRates = [:]
             }
             var apps = self.apps
             var list: [Network_App] = []
