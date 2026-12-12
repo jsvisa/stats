@@ -68,12 +68,6 @@ internal class Preview: PreviewWrapper {
     private var processesSection: PreferencesSection? = nil
     private var topAppsRows: [AppUsageRow] = []
     private var topAppsSection: PreferencesSection? = nil
-    private var appUsageLiveRows: [AppUsageRow] = []
-    private var appUsageHistoryRows: [AppUsageRow] = []
-    private var appUsageLiveContainer: NSStackView? = nil
-    private var appUsageHistoryContainer: NSStackView? = nil
-    private var appUsageHistorySection: PreferencesSection? = nil
-    private var appUsageRange: HistoryRange = .live
     private var latestApps: [Network_App]? = nil
     private var topListMode: String {
         Store.shared.string(key: "\(self.module.stringValue)_topList", defaultValue: "both")
@@ -122,7 +116,6 @@ internal class Preview: PreviewWrapper {
         let historySection = PreferencesSection(title: localizedString("Usage history"), accessory: history.control, [history, self.historySummaryView()])
         self.historySection = historySection
         self.addArrangedSubview(historySection)
-        self.addArrangedSubview(self.appUsageHistoryView())
         let connectivity = self.connectivityView()
         let connectivitySection = PreferencesSection(title: localizedString("Connectivity history"), [connectivity, self.connectivitySummaryView()])
         self.connectivitySection = connectivitySection
@@ -157,11 +150,6 @@ internal class Preview: PreviewWrapper {
         self.subviews.forEach { $0.removeFromSuperview() }
         self.topAppsRows = []
         self.topAppsSection = nil
-        self.appUsageLiveRows = []
-        self.appUsageHistoryRows = []
-        self.appUsageLiveContainer = nil
-        self.appUsageHistoryContainer = nil
-        self.appUsageHistorySection = nil
         self.chart = nil
         self.grid = nil
         self.historySection = nil
@@ -271,7 +259,6 @@ internal class Preview: PreviewWrapper {
         view.liveDuration = self.liveSummaryDuration
         view.summary = { [weak self] range, buckets in
             self?.renderHistorySummary(range, buckets)
-            self?.loadAppUsageHistory(range)
         }
         view.heightAnchor.constraint(equalToConstant: 140).isActive = true
         
@@ -535,73 +522,9 @@ internal class Preview: PreviewWrapper {
         return section
     }
     
-    // Per-app totals: Live shows the cumulative totals since the reset, the history ranges
-    // aggregate the samples recorded by the reader; the range follows the Usage history.
-    private func appUsageHistoryView() -> NSView {
-        let stack: NSStackView = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        
-        let liveContainer: NSStackView = NSStackView()
-        liveContainer.orientation = .vertical
-        liveContainer.alignment = .leading
-        liveContainer.spacing = 0
-        liveContainer.addArrangedSubview(AppUsageRow.header(downloadColor: self.downloadColor, uploadColor: self.uploadColor))
-        self.appUsageLiveRows = []
-        for _ in 0..<6 {
-            let row = AppUsageRow()
-            self.appUsageLiveRows.append(row)
-            liveContainer.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: liveContainer.widthAnchor).isActive = true
-        }
-        
-        let historyContainer: NSStackView = NSStackView()
-        historyContainer.orientation = .vertical
-        historyContainer.alignment = .leading
-        historyContainer.spacing = 0
-        historyContainer.addArrangedSubview(AppUsageRow.header(downloadColor: self.downloadColor, uploadColor: self.uploadColor))
-        self.appUsageHistoryRows = []
-        for _ in 0..<6 {
-            let row = AppUsageRow()
-            self.appUsageHistoryRows.append(row)
-            historyContainer.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: historyContainer.widthAnchor).isActive = true
-        }
-        historyContainer.isHidden = true
-        
-        stack.addArrangedSubview(liveContainer)
-        stack.addArrangedSubview(historyContainer)
-        
-        let section = PreferencesSection(title: localizedString("App usage history"), [stack])
-        section.isHidden = self.topListMode != "both" && self.topListMode != "apps"
-        self.appUsageHistorySection = section
-        self.appUsageLiveContainer = liveContainer
-        self.appUsageHistoryContainer = historyContainer
-        
-        return section
-    }
-    
     public func appUsageCallback(_ list: [Network_App]?) {
         self.latestApps = list
         self.renderTopApps()
-        if self.appUsageRange == .live {
-            self.renderAppUsageLive()
-        }
-    }
-    
-    private func renderAppUsageLive() {
-        guard !self.appUsageLiveRows.isEmpty else { return }
-        let hidden = self.hiddenApps
-        var filled = 0
-        for app in self.latestApps ?? [] where !hidden.contains(app.identifier) {
-            guard filled < self.appUsageLiveRows.count else { break }
-            self.appUsageLiveRows[filled].set(app)
-            filled += 1
-        }
-        for i in filled..<self.appUsageLiveRows.count {
-            self.appUsageLiveRows[i].clear()
-        }
     }
     
     private func renderTopApps() {
@@ -618,46 +541,6 @@ internal class Preview: PreviewWrapper {
         }
     }
     
-    // The App usage list follows the range selected for the Usage history: Live shows the
-    // cumulative totals since the reset, the history ranges aggregate the recorded samples.
-    private func loadAppUsageHistory(_ range: HistoryRange) {
-        self.appUsageRange = range
-        if range == .live {
-            self.appUsageHistoryContainer?.isHidden = true
-            self.appUsageLiveContainer?.isHidden = false
-            self.renderAppUsageLive()
-            return
-        }
-        self.appUsageLiveContainer?.isHidden = true
-        self.appUsageHistoryContainer?.isHidden = false
-        
-        let now = Date()
-        let interval = range.interval
-        let start = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / interval) * interval) - range.duration + interval)
-        DB.shared.loadHistory(key: "\(self.module.stringValue)@AppUsageReader", from: start, to: now, interval: interval) { [weak self] buckets in
-            self?.renderAppUsageHistory(buckets)
-        }
-    }
-    
-    private func renderAppUsageHistory(_ buckets: [HistoryBucket]) {
-        guard !self.appUsageHistoryRows.isEmpty else { return }
-        var known: [String: Network_App] = [:]
-        if let list = self.latestApps {
-            for app in list {
-                known[app.identifier] = app
-            }
-        }
-        let rows = AppUsageRow.aggregateAppUsage(buckets, hidden: self.hiddenApps, known: known)
-        
-        for (i, row) in self.appUsageHistoryRows.enumerated() {
-            if i < rows.count {
-                row.set(rows[i])
-            } else {
-                row.clear()
-            }
-        }
-    }
-    
     // Rebuilds the top lists after the Top lists setting changed.
     public func topListsUpdated() {
         DispatchQueue.main.async(execute: {
@@ -665,15 +548,6 @@ internal class Preview: PreviewWrapper {
             let mode = self.topListMode
             self.processesSection?.isHidden = mode == "apps" || mode == "off" || self.numberOfProcesses == 0
             self.topAppsSection?.isHidden = mode != "apps"
-            let showApps = mode == "both" || mode == "apps"
-            self.appUsageHistorySection?.isHidden = !showApps
-            if showApps {
-                if self.appUsageRange == .live {
-                    self.renderAppUsageLive()
-                } else {
-                    self.loadAppUsageHistory(self.appUsageRange)
-                }
-            }
         })
     }
     
