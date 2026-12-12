@@ -164,15 +164,37 @@ public struct Network_Process: Codable, Process_p {
 public struct Network_App: Codable {
     var identifier: String = "" // bundle identifier, or the executable name when the process has no bundle
     var name: String = ""
-    var pid: Int = 0 // a live representative process, used for the icon
+    var pid: Int = 0 // a live representative process, used as the icon fallback
+    // The app bundle or executable path, used by the popup to resolve the app icon.
+    var path: String = ""
     var download: Int64 = 0
     var upload: Int64 = 0
     // The part of the totals that went through a metered connection, e.g. a phone hotspot.
     var meteredDownload: Int64 = 0
     var meteredUpload: Int64 = 0
-    
+
     var total: Int64 {
         self.download + self.upload
+    }
+    
+    private enum CodingKeys: String, CodingKey {
+        case identifier, name, pid, path, download, upload, meteredDownload, meteredUpload
+    }
+}
+
+extension Network_App {
+    // Values persisted by an older build miss the newer fields; the synthesized decoder would
+    // throw on them and the whole stored list would be dropped.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.identifier = try container.decodeIfPresent(String.self, forKey: .identifier) ?? ""
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.pid = try container.decodeIfPresent(Int.self, forKey: .pid) ?? 0
+        self.path = try container.decodeIfPresent(String.self, forKey: .path) ?? ""
+        self.download = try container.decodeIfPresent(Int64.self, forKey: .download) ?? 0
+        self.upload = try container.decodeIfPresent(Int64.self, forKey: .upload) ?? 0
+        self.meteredDownload = try container.decodeIfPresent(Int64.self, forKey: .meteredDownload) ?? 0
+        self.meteredUpload = try container.decodeIfPresent(Int64.self, forKey: .meteredUpload) ?? 0
     }
 }
 
@@ -280,7 +302,7 @@ public class Network: Module {
         }
         self.settingsView.appUsageStateCallback = { [weak self] in
             guard let self else { return }
-            self.popupView.appUsageUpdated()
+            self.popupView.topListsUpdated()
             DispatchQueue.global(qos: .background).async { [weak self] in
                 self?.appUsageReader?.read()
             }
