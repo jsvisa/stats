@@ -997,17 +997,31 @@ public class ProcessReader: Reader<[Network_Process]> {
 }
 
 // Groups the traffic of all processes of one app into cumulative per-app totals, split into the
-// metered part. Unlike `ProcessReader` it samples in the background at a low rate and does not
-// need an open view, so the totals survive popup cycles and app relaunches.
+// metered part. Unlike `ProcessReader` it samples in the background and does not need an open
+// view, so the totals survive popup cycles and app relaunches.
+//
+// nettop is NOT spawned per tick: repeated in-process spawns were wedging Foundation's task
+// setup, so a single long-lived `sh` child prints a nettop CSV round every few seconds and this
+// reader consumes the latest complete round from the pipe.
 public class AppUsageReader: Reader<[Network_App]> {
     private let title: String = "Network"
-    private let readLock = NSLock()
     private let variablesQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageReader")
-    // Cumulative byte counters each seen pid had at its last sample, so a tick adds only the delta.
-    // nettop counters are per process lifetime: a new pid starts from a fresh baseline, and a
-    // process that exited is dropped so its counters cannot leak into a reused pid.
+    // Cumulative byte counters each seen pid had at its last consumed round, so a round adds only
+    // the delta. nettop counters are per process lifetime: a new pid starts from a fresh baseline
+    // and a process that exited is dropped so its counters cannot leak into a reused pid.
     private var baselines: [Int: Bandwidth] = [:]
     private var apps: [String: Network_App] = [:]
+    
+    // The nettop stream (confined to `streamQueue`): one `sh` child printing CSV rounds on stdout.
+    private let streamQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageStream")
+    private var process: Process? = nil
+    private var pipe: Pipe? = nil
+    // Parsed under `variablesQueue`: lines of the round being read and of the last complete one.
+    private var lineBuffer = Data()
+    private var headerSeen = false
+    private var round: [Int: (name: String, identifier: String, download: Int64, upload: Int64)] = [:]
+    private var latestRound: [Int: (name: String, identifier: String, download: Int64, upload: Int64)] = [:]
+    private var latestRoundAt: Date? = nil
     
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsagePath")
@@ -1015,6 +1029,8 @@ public class AppUsageReader: Reader<[Network_App]> {
     private var metered: Bool {
         self.variablesQueue.sync { self._metered }
     }
+    
+    private static let nettopArguments = "-P -L 1 -n -k 'time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch'"
     
     private var state: Bool {
         Store.shared.bool(key: "\(self.title)_appUsage", defaultValue: false)
@@ -1037,9 +1053,9 @@ public class AppUsageReader: Reader<[Network_App]> {
     }
     
     public override func setup() {
-        // The module start applies the shared Network update interval (1s); running nettop at that
-        // rate would be too heavy, so a fixed low rate is set here and wins once non-nil
-        // (`initStoreValues` only fills a nil interval).
+        // The module start would apply the shared Network update interval (1s); nettop rounds are
+        // consumed from the stream instead, so this interval only sets the publish rate
+        // (`initStoreValues` only fills a nil interval, so this value wins).
         self.interval = Double(Store.shared.int(key: "\(self.title)_appUsageInterval", defaultValue: 30))
         
         if let list = self.value {
@@ -1053,95 +1069,188 @@ public class AppUsageReader: Reader<[Network_App]> {
             self.variablesQueue.sync { self._metered = path.isExpensive }
         }
         self.pathMonitor.start(queue: self.pathQueue)
+        
+        self.streamQueue.async { [weak self] in
+            self?.startStream()
+        }
     }
     
     public override func terminate() {
         self.pathMonitor.cancel()
+        self.streamQueue.async { [weak self] in
+            self?.stopStream()
+        }
     }
     
     public override func read() {
-        guard self.readLock.try() else { return }
-        defer { self.readLock.unlock() }
-        
         guard self.state else {
             self.clear(dropBaselines: true)
+            self.streamQueue.async { [weak self] in
+                self?.stopStream()
+            }
             return
         }
         
-        guard let output = process(
-            path: "/usr/bin/nettop",
-            arguments: ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
-            environment: [
-                "NSUnbufferedIO": "YES",
-                "LC_ALL": "en_US.UTF-8"
-            ],
-            timeout: 5
-        ) else { return }
-        
-        let metered = self.metered
-        var samples: [(pid: Int, name: String, identifier: String, download: Int64, upload: Int64)] = []
-        var firstLine = false
-        output.enumerateLines { (line, _) in
-            if !firstLine {
-                firstLine = true
-                return
+        // The stream prints a round every ~11s; a longer silence means the child died, so retry.
+        let age = self.latestRoundAt.map{ Date().timeIntervalSince($0) }
+        if age == nil || age! > 60 {
+            self.streamQueue.async { [weak self] in
+                self?.startStream()
             }
-            
-            let parsedLine = line.split(separator: ",")
-            guard parsedLine.count >= 3,
-                  let download = Int64(parsedLine[1]), download >= 0,
-                  let upload = Int64(parsedLine[2]), upload >= 0 else { return }
-            
-            let nameArray = parsedLine[0].split(separator: ".")
-            guard let pid = nameArray.last.flatMap({ Int($0) }), pid != 0 else { return } // pid 0 is the kernel
-            let processName = nameArray.dropLast().joined(separator: ".")
-            guard !processName.isEmpty else { return }
-            
-            var identifier = processName
-            var name = processName
-            if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
-                identifier = app.bundleIdentifier ?? identifier
-                name = app.localizedName ?? name
-            } else if let bundle = self.bundleInfo(for: pid) {
-                // Helper processes are not running applications; count them toward their app bundle.
-                identifier = bundle.identifier
-                name = bundle.name
-            }
-            
-            samples.append((pid, name, identifier, download, upload))
         }
         
-        self.checkUsageReset()
+        let metered = self.metered
         let list = self.variablesQueue.sync { () -> [Network_App] in
-            var seen: Set<Int> = []
-            for sample in samples {
-                seen.insert(sample.pid)
-                guard let baseline = self.baselines[sample.pid] else {
+            for (pid, row) in self.latestRound {
+                guard let baseline = self.baselines[pid] else {
                     // First sight of the process: its counters cover its whole lifetime, store them without counting.
-                    self.baselines[sample.pid] = Bandwidth(upload: sample.upload, download: sample.download)
+                    self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
                     continue
                 }
-                self.baselines[sample.pid] = Bandwidth(upload: sample.upload, download: sample.download)
+                self.baselines[pid] = Bandwidth(upload: row.upload, download: row.download)
                 
-                let download = max(0, sample.download - baseline.download)
-                let upload = max(0, sample.upload - baseline.upload)
+                let download = max(0, row.download - baseline.download)
+                let upload = max(0, row.upload - baseline.upload)
                 guard download != 0 || upload != 0 else { continue }
                 
-                var app = self.apps[sample.identifier] ?? Network_App(identifier: sample.identifier, name: sample.name, pid: sample.pid)
-                app.name = sample.name
-                app.pid = sample.pid
+                var app = self.apps[row.identifier] ?? Network_App(identifier: row.identifier, name: row.name, pid: pid)
+                app.name = row.name
+                app.pid = pid
                 app.download += download
                 app.upload += upload
                 if metered {
                     app.meteredDownload += download
                     app.meteredUpload += upload
                 }
-                self.apps[sample.identifier] = app
+                self.apps[row.identifier] = app
             }
-            self.baselines = self.baselines.filter{ seen.contains($0.key) }
+            self.baselines = self.baselines.filter{ self.latestRound[$0.key] != nil }
             return self.apps.values.sorted{ $0.total > $1.total }
         }
+        self.checkUsageReset()
         self.callback(list)
+    }
+    
+    // MARK: - nettop stream
+    
+    // Spawns the one long-lived child on the stream queue; a repeat call is a no-op.
+    private func startStream() {
+        guard self.process == nil, self.state else { return }
+        
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "while :; do /usr/bin/nettop \(AppUsageReader.nettopArguments) 2>/dev/null; sleep 10; done"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        process.standardInput = Pipe()
+        
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard let self, !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            self.streamQueue.async { [weak self] in
+                self?.consume(data)
+            }
+        }
+        process.terminationHandler = { [weak self] _ in
+            self?.streamQueue.async { [weak self] in
+                self?.streamEnded()
+            }
+        }
+        
+        do {
+            try process.run()
+        } catch {
+            debug("AppUsageReader: failed to start the nettop stream: \(error.localizedDescription)", log: self.log)
+            return
+        }
+        self.process = process
+        self.pipe = pipe
+        debug("AppUsageReader: nettop stream started", log: self.log)
+    }
+    
+    private func stopStream() {
+        guard let process = self.process else { return }
+        self.pipe?.fileHandleForReading.readabilityHandler = nil
+        self.pipe = nil
+        self.process = nil
+        self.resetRound()
+        process.terminate()
+    }
+    
+    // EOF on the pipe and child termination both land here; only the first call acts.
+    private func streamEnded() {
+        guard self.process != nil else { return }
+        self.resetRound()
+        guard self.state else { return }
+        
+        debug("AppUsageReader: nettop stream ended, restarting", log: self.log)
+        self.streamQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.startStream()
+        }
+    }
+    
+    // Clears the in-flight round; the buffer fields live under `variablesQueue`.
+    private func resetRound() {
+        self.variablesQueue.sync {
+            self.lineBuffer = Data()
+            self.headerSeen = false
+            self.round = [:]
+        }
+    }
+    
+    private func consume(_ data: Data) {
+        self.variablesQueue.sync {
+            self.lineBuffer.append(data)
+            while let range = self.lineBuffer.firstRange(of: Data([0x0A])) {
+                let line = String(decoding: self.lineBuffer[..<range.lowerBound], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                self.lineBuffer.removeSubrange(..<range.upperBound)
+                guard !line.isEmpty else { continue }
+                
+                // Every round starts with the header row, so a header completes the previous round.
+                if line.hasPrefix("bytes_in") || line.hasPrefix(",bytes_in") {
+                    if self.headerSeen {
+                        self.latestRound = self.round
+                        self.latestRoundAt = Date()
+                    }
+                    self.round = [:]
+                    self.headerSeen = true
+                    continue
+                }
+                self.parse(line)
+            }
+        }
+    }
+    
+    // Called with `variablesQueue` held; parses one `name.pid,bytes_in,bytes_out` row.
+    private func parse(_ line: String) {
+        guard self.headerSeen else { return }
+        
+        let columns = line.split(separator: ",")
+        guard columns.count >= 3,
+              let download = Int64(columns[1]), download >= 0,
+              let upload = Int64(columns[2]), upload >= 0 else { return }
+        
+        let nameArray = columns[0].split(separator: ".")
+        guard let pid = nameArray.last.flatMap({ Int($0) }), pid != 0 else { return } // pid 0 is the kernel
+        let processName = nameArray.dropLast().joined(separator: ".")
+        guard !processName.isEmpty else { return }
+        
+        var identifier = processName
+        var name = processName
+        if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+            identifier = app.bundleIdentifier ?? identifier
+            name = app.localizedName ?? name
+        } else if let bundle = self.bundleInfo(for: pid) {
+            // Helper processes are not running applications; count them toward their app bundle.
+            identifier = bundle.identifier
+            name = bundle.name
+        }
+        
+        self.round[pid] = (name, identifier, download, upload)
     }
     
     // Resolves the app bundle a process was launched from, so helpers count toward their app.
