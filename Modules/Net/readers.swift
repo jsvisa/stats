@@ -1013,6 +1013,8 @@ public class AppUsageReader: Reader<[Network_App]> {
     private var apps: [String: Network_App] = [:]
     // Per-app amounts transferred during the last consumed round; persisted as the history sample.
     private var _lastDeltas: [String: AppUsageHistoryDelta] = [:]
+    // When the last consumed round happened, so per-app rates can be derived from the deltas.
+    private var lastTickAt: Date? = nil
     
     // The nettop stream (confined to `streamQueue`): one `sh` child printing CSV rounds on stdout.
     private let streamQueue = DispatchQueue(label: "eu.exelban.NetworkAppUsageStream")
@@ -1109,8 +1111,11 @@ public class AppUsageReader: Reader<[Network_App]> {
         }
         
         let metered = self.metered
+        let now = Date()
+        let elapsed = self.lastTickAt.map{ now.timeIntervalSince($0) } ?? 0
         let list = self.variablesQueue.sync { () -> [Network_App] in
             var deltas: [String: AppUsageHistoryDelta] = [:]
+            var rates: [String: (download: Double, upload: Double)] = [:]
             for (pid, row) in self.latestRound {
                 guard let baseline = self.baselines[pid] else {
                     // First sight of the process: its counters cover its whole lifetime, store them without counting.
@@ -1144,11 +1149,20 @@ public class AppUsageReader: Reader<[Network_App]> {
                     md: delta.md + (metered ? download : 0),
                     mu: delta.mu + (metered ? upload : 0)
                 )
+                if elapsed > 0 {
+                    rates[row.identifier] = (Double(download) / elapsed, Double(upload) / elapsed)
+                }
             }
             self.baselines = self.baselines.filter{ self.latestRound[$0.key] != nil }
             self._lastDeltas = deltas
+            for (identifier, value) in self.apps {
+                let rate = rates[identifier]
+                self.apps[identifier]?.rateDownload = rate?.download ?? 0
+                self.apps[identifier]?.rateUpload = rate?.upload ?? 0
+            }
             return self.apps.values.sorted{ $0.total > $1.total }
         }
+        self.lastTickAt = now
         self.checkUsageReset()
         self.callback(list)
     }

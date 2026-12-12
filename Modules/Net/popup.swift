@@ -864,7 +864,6 @@ internal class Popup: PopupWrapper {
     // history stores amounts keyed by identifier, so names and icons come from the known apps.
     private func renderAppUsageHistory(_ range: HistoryRange, _ buckets: [HistoryBucket]) {
         guard !self.historyRows.isEmpty else { return }
-        let hidden = self.hiddenApps
         
         var known: [String: Network_App] = [:]
         if let list = self.appUsageCache.value {
@@ -872,71 +871,15 @@ internal class Popup: PopupWrapper {
                 known[app.identifier] = app
             }
         }
-        
-        var totals: [String: (download: Double, upload: Double, meteredDownload: Double, meteredUpload: Double)] = [:]
-        for bucket in buckets {
-            for (path, stat) in bucket.values {
-                let segments = path.split(separator: "/").map(String.init)
-                guard segments.count == 2,
-                      let identifier = Self.historyKey(segments[0]),
-                      let field = Self.historyKey(segments[1]) else { continue }
-                guard var entry = totals[identifier] else {
-                    var fresh = (download: 0.0, upload: 0.0, meteredDownload: 0.0, meteredUpload: 0.0)
-                    switch field {
-                    case "d": fresh.download = stat.sum ?? (stat.average * stat.duration)
-                    case "u": fresh.upload = stat.sum ?? (stat.average * stat.duration)
-                    case "md": fresh.meteredDownload = stat.sum ?? (stat.average * stat.duration)
-                    case "mu": fresh.meteredUpload = stat.sum ?? (stat.average * stat.duration)
-                    default: continue
-                    }
-                    totals[identifier] = fresh
-                    continue
-                }
-                let amount = stat.sum ?? (stat.average * stat.duration)
-                switch field {
-                case "d": entry.download += amount
-                case "u": entry.upload += amount
-                case "md": entry.meteredDownload += amount
-                case "mu": entry.meteredUpload += amount
-                default: continue
-                }
-                totals[identifier] = entry
-            }
-        }
-        totals = totals.filter{ !hidden.contains($0.key) }
-        
-        let rows = totals
-            .map{ identifier, entry -> (app: Network_App, total: Double) in
-                let known = known[identifier]
-                let app = Network_App(
-                    identifier: identifier,
-                    name: known?.name ?? identifier,
-                    pid: known?.pid ?? 0,
-                    path: known?.path ?? "",
-                    download: Int64(entry.download.rounded()),
-                    upload: Int64(entry.upload.rounded()),
-                    meteredDownload: Int64(entry.meteredDownload.rounded()),
-                    meteredUpload: Int64(entry.meteredUpload.rounded())
-                )
-                return (app, entry.download + entry.upload)
-            }
-            .sorted{ $0.total > $1.total }
+        let rows = AppUsageRow.aggregateAppUsage(buckets, hidden: self.hiddenApps, known: known)
         
         for (i, row) in self.historyRows.enumerated() {
             if i < rows.count {
-                row.set(rows[i].app, hideAction: #selector(self.hideApp(_:)), target: self)
+                row.set(rows[i], hideAction: #selector(self.hideApp(_:)), target: self)
             } else {
                 row.clear()
             }
         }
-    }
-    
-    // History paths look like "/field:<identifier>/field:<field>"; identifiers escape ~ and /.
-    private static func historyKey(_ segment: String) -> String? {
-        guard segment.hasPrefix("field:") else { return nil }
-        return segment.dropFirst(6)
-            .replacingOccurrences(of: "~1", with: "/")
-            .replacingOccurrences(of: "~0", with: "~")
     }
     
     private func renderProcesses(_ list: [Network_Process]) {
@@ -1215,8 +1158,9 @@ private class BandwidthRow: NSView {
     }
 }
 
-// One row of the App usage section: the app icon and name, and the cumulative transferred amounts.
-private final class AppUsageRow: NSStackView {
+// One row of an App usage list: the app icon and name, and either the cumulative transferred
+// amounts or the live per second rates.
+final class AppUsageRow: NSStackView {
     static let valueWidth: CGFloat = 78
     static let rowHeight: CGFloat = 22
     
@@ -1233,8 +1177,16 @@ private final class AppUsageRow: NSStackView {
     private let downloadField: ValueField = ValueField()
     private let uploadField: ValueField = ValueField()
     
-    init(width: CGFloat) {
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: AppUsageRow.rowHeight))
+    private var base: DataSizeBase {
+        DataSizeBase(rawValue: Store.shared.string(key: "Network_base", defaultValue: "byte")) ?? .byte
+    }
+    private var speedUnit: String {
+        networkSpeedUnit(from: Store.shared.string(key: "Network_speedUnit", defaultValue: NetworkSpeedUnitAuto)).key
+    }
+    
+    // Without a width the row follows its container; the creator is expected to pin it.
+    init(width: CGFloat? = nil) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width ?? 0, height: AppUsageRow.rowHeight))
         self.orientation = .horizontal
         self.alignment = .centerY
         self.distribution = .fill
@@ -1249,7 +1201,9 @@ private final class AppUsageRow: NSStackView {
         self.addArrangedSubview(self.uploadField)
         
         self.heightAnchor.constraint(equalToConstant: AppUsageRow.rowHeight).isActive = true
-        self.widthAnchor.constraint(equalToConstant: width).isActive = true
+        if let width {
+            self.widthAnchor.constraint(equalToConstant: width).isActive = true
+        }
         self.iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
         self.iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
         self.downloadField.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
@@ -1260,11 +1214,16 @@ private final class AppUsageRow: NSStackView {
         fatalError("init(coder:) has not been implemented")
     }
     
-    func set(_ app: Network_App, hideAction: Selector?, target: AnyObject?) {
+    func set(_ app: Network_App, rates: Bool = false, hideAction: Selector? = nil, target: AnyObject? = nil) {
         self.iconView.image = self.appIcon(app)
         self.labelView.stringValue = app.name
-        self.downloadField.stringValue = Units(bytes: app.download).getReadableMemory()
-        self.uploadField.stringValue = Units(bytes: app.upload).getReadableMemory()
+        if rates {
+            self.downloadField.stringValue = Units(bytes: Int64(app.rateDownload.rounded())).getReadableSpeed(base: self.base, unit: self.speedUnit)
+            self.uploadField.stringValue = Units(bytes: Int64(app.rateUpload.rounded())).getReadableSpeed(base: self.base, unit: self.speedUnit)
+        } else {
+            self.downloadField.stringValue = Units(bytes: app.download).getReadableMemory()
+            self.uploadField.stringValue = Units(bytes: app.upload).getReadableMemory()
+        }
         
         var tooltip = "\(localizedString("Downloading")): \(self.downloadField.stringValue)\n\(localizedString("Uploading")): \(self.uploadField.stringValue)"
         if app.meteredDownload != 0 || app.meteredUpload != 0 {
@@ -1309,7 +1268,7 @@ private final class AppUsageRow: NSStackView {
         return ProcessIconCache.shared.icon(for: app.pid)
     }
     
-    static func header(width: CGFloat, downloadColor: NSColor, uploadColor: NSColor) -> NSView {
+    static func header(width: CGFloat? = nil, downloadColor: NSColor, uploadColor: NSColor) -> NSView {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -1330,10 +1289,57 @@ private final class AppUsageRow: NSStackView {
         
         row.translatesAutoresizingMaskIntoConstraints = false
         row.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        row.widthAnchor.constraint(equalToConstant: width).isActive = true
+        if let width {
+            row.widthAnchor.constraint(equalToConstant: width).isActive = true
+        }
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         download.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
         upload.widthAnchor.constraint(equalToConstant: AppUsageRow.valueWidth).isActive = true
         return row
+    }
+    
+    // Aggregates the per-app history buckets into a sorted app list; names and icons resolve from
+    // `known` (the apps currently tracked) and hidden identifiers are dropped.
+    static func aggregateAppUsage(_ buckets: [HistoryBucket], hidden: Set<String>, known: [String: Network_App]) -> [Network_App] {
+        var totals: [String: (download: Double, upload: Double, meteredDownload: Double, meteredUpload: Double)] = [:]
+        for bucket in buckets {
+            for (path, stat) in bucket.values {
+                let segments = path.split(separator: "/").map(String.init)
+                guard segments.count == 2, let identifier = Self.historyKey(segments[0]), let field = Self.historyKey(segments[1]) else { continue }
+                let amount = stat.sum ?? (stat.average * stat.duration)
+                var entry = totals[identifier] ?? (0, 0, 0, 0)
+                switch field {
+                case "d": entry.download += amount
+                case "u": entry.upload += amount
+                case "md": entry.meteredDownload += amount
+                case "mu": entry.meteredUpload += amount
+                default: continue
+                }
+                totals[identifier] = entry
+            }
+        }
+        return totals.filter{ !hidden.contains($0.key) }
+            .map{ identifier, entry -> Network_App in
+                let known = known[identifier]
+                return Network_App(
+                    identifier: identifier,
+                    name: known?.name ?? identifier,
+                    pid: known?.pid ?? 0,
+                    path: known?.path ?? "",
+                    download: Int64(entry.download.rounded()),
+                    upload: Int64(entry.upload.rounded()),
+                    meteredDownload: Int64(entry.meteredDownload.rounded()),
+                    meteredUpload: Int64(entry.meteredUpload.rounded())
+                )
+            }
+            .sorted{ $0.total > $1.total }
+    }
+    
+    // History paths look like "/field:<identifier>/field:<field>"; identifiers escape ~ and /.
+    private static func historyKey(_ segment: String) -> String? {
+        guard segment.hasPrefix("field:") else { return nil }
+        return segment.dropFirst(6)
+            .replacingOccurrences(of: "~1", with: "/")
+            .replacingOccurrences(of: "~0", with: "~")
     }
 }

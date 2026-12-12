@@ -171,13 +171,17 @@ public struct Network_App: Codable {    var identifier: String = "" // bundle id
     // The part of the totals that went through a metered connection, e.g. a phone hotspot.
     var meteredDownload: Int64 = 0
     var meteredUpload: Int64 = 0
+    // Per second rates of the last consumed round, for "Top apps" style live lists (not recorded
+    // into the history).
+    var rateDownload: Double = 0
+    var rateUpload: Double = 0
 
     var total: Int64 {
         self.download + self.upload
     }
     
     private enum CodingKeys: String, CodingKey {
-        case identifier, name, pid, path, download, upload, meteredDownload, meteredUpload
+        case identifier, name, pid, path, download, upload, meteredDownload, meteredUpload, rateDownload, rateUpload
     }
 }
 
@@ -194,6 +198,8 @@ extension Network_App {
         self.upload = try container.decodeIfPresent(Int64.self, forKey: .upload) ?? 0
         self.meteredDownload = try container.decodeIfPresent(Int64.self, forKey: .meteredDownload) ?? 0
         self.meteredUpload = try container.decodeIfPresent(Int64.self, forKey: .meteredUpload) ?? 0
+        self.rateDownload = try container.decodeIfPresent(Double.self, forKey: .rateDownload) ?? 0
+        self.rateUpload = try container.decodeIfPresent(Double.self, forKey: .rateUpload) ?? 0
     }
 }
 
@@ -281,6 +287,7 @@ public class Network: Module {
         self.appUsageReader = AppUsageReader(.network, history: true) { [weak self] value in
             guard let self, let value else { return }
             self.popupView.appUsageCallback(value)
+            self.previewView.appUsageCallback(value)
         }
         
         self.settingsView.callbackWhenUpdateNumberOfProcesses = { [weak self] in
@@ -315,6 +322,7 @@ public class Network: Module {
         self.settingsView.appUsageStateCallback = { [weak self] in
             guard let self else { return }
             self.popupView.topListsUpdated()
+            self.previewView.topListsUpdated()
             DispatchQueue.global(qos: .background).async { [weak self] in
                 self?.appUsageReader?.read()
             }

@@ -66,6 +66,17 @@ internal class Preview: PreviewWrapper {
     
     private var processes: ProcessesView? = nil
     private var processesSection: PreferencesSection? = nil
+    private var topAppsRows: [AppUsageRow] = []
+    private var topAppsSection: PreferencesSection? = nil
+    private var appUsageHistoryRows: [AppUsageRow] = []
+    private var appUsageHistorySection: PreferencesSection? = nil
+    private var latestApps: [Network_App]? = nil
+    private var topListMode: String {
+        Store.shared.string(key: "\(self.module.stringValue)_topList", defaultValue: "both")
+    }
+    private var hiddenApps: Set<String> {
+        Set(Store.shared.array(key: "\(self.module.stringValue)_appUsageHidden", defaultValue: []) as? [String] ?? [])
+    }
     
     private var numberOfProcesses: Int {
         Store.shared.int(key: "\(self.module.stringValue)_processes", defaultValue: 8)
@@ -107,6 +118,7 @@ internal class Preview: PreviewWrapper {
         let historySection = PreferencesSection(title: localizedString("Usage history"), accessory: history.control, [history, self.historySummaryView()])
         self.historySection = historySection
         self.addArrangedSubview(historySection)
+        self.addArrangedSubview(self.appUsageHistoryView())
         let connectivity = self.connectivityView()
         let connectivitySection = PreferencesSection(title: localizedString("Connectivity history"), [connectivity, self.connectivitySummaryView()])
         self.connectivitySection = connectivitySection
@@ -127,16 +139,22 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(PreferencesSection(title: localizedString("Address"), [self.addressesView()]))
         
         self.addArrangedSubview(self.topProcesses())
+        self.addArrangedSubview(self.topApps())
         
         if let value = self.latestUsage { self.renderUsage(value) }
         self.renderConnectivity(self.latestConnectivity)
         if let list = self.latestProcesses { self.renderProcesses(list) }
+        self.renderTopApps()
     }
     
     public override func unloadContent() {
         self.processes?.setLock(false)
         self.arrangedSubviews.forEach { self.removeArrangedSubview($0) }
         self.subviews.forEach { $0.removeFromSuperview() }
+        self.topAppsRows = []
+        self.topAppsSection = nil
+        self.appUsageHistoryRows = []
+        self.appUsageHistorySection = nil
         self.chart = nil
         self.grid = nil
         self.historySection = nil
@@ -246,6 +264,7 @@ internal class Preview: PreviewWrapper {
         view.liveDuration = self.liveSummaryDuration
         view.summary = { [weak self] range, buckets in
             self?.renderHistorySummary(range, buckets)
+            self?.loadAppUsageHistory(range)
         }
         view.heightAnchor.constraint(equalToConstant: 140).isActive = true
         
@@ -477,10 +496,115 @@ internal class Preview: PreviewWrapper {
         self.processes = view
         
         let section = PreferencesSection(title: localizedString("Top processes"), [view])
-        section.isHidden = self.numberOfProcesses == 0
+        section.isHidden = self.numberOfProcesses == 0 || self.topListMode == "apps" || self.topListMode == "off"
         self.processesSection = section
         
         return section
+    }
+    
+    // Live per-app rates, shown instead of Top processes when the Top lists setting picks apps.
+    private func topApps() -> NSView {
+        let container: NSStackView = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 0
+        container.addArrangedSubview(AppUsageRow.header(downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        self.topAppsRows = []
+        for _ in 0..<6 {
+            let row = AppUsageRow()
+            self.topAppsRows.append(row)
+            container.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+        }
+        container.addArrangedSubview(NSView()) // trailing filler keeps the rows at their height
+        
+        let section = PreferencesSection(title: localizedString("Top apps"), [container])
+        section.isHidden = self.topListMode != "apps"
+        self.topAppsSection = section
+        
+        return section
+    }
+    
+    // Per-app totals over the range selected for the Usage history; refreshed together with it.
+    private func appUsageHistoryView() -> NSView {
+        let container: NSStackView = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 0
+        container.addArrangedSubview(AppUsageRow.header(downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        self.appUsageHistoryRows = []
+        for _ in 0..<6 {
+            let row = AppUsageRow()
+            self.appUsageHistoryRows.append(row)
+            container.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+        }
+        container.addArrangedSubview(NSView())
+        
+        let section = PreferencesSection(title: localizedString("App usage history"), [container])
+        section.isHidden = self.topListMode != "both" && self.topListMode != "apps"
+        self.appUsageHistorySection = section
+        
+        return section
+    }
+    
+    public func appUsageCallback(_ list: [Network_App]?) {
+        self.latestApps = list
+        self.renderTopApps()
+    }
+    
+    private func renderTopApps() {
+        guard !self.topAppsRows.isEmpty else { return }
+        let hidden = self.hiddenApps
+        var filled = 0
+        for app in self.latestApps ?? [] where !hidden.contains(app.identifier) {
+            guard filled < self.topAppsRows.count else { break }
+            self.topAppsRows[filled].set(app, rates: true)
+            filled += 1
+        }
+        for i in filled..<self.topAppsRows.count {
+            self.topAppsRows[i].clear()
+        }
+    }
+    
+    // The App usage history list follows the range selected for the Usage history.
+    private func loadAppUsageHistory(_ range: HistoryRange) {
+        let now = Date()
+        let interval = range.interval
+        let start = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / interval) * interval) - range.duration + interval)
+        DB.shared.loadHistory(key: "\(self.module.stringValue)@AppUsageReader", from: start, to: now, interval: interval) { [weak self] buckets in
+            self?.renderAppUsageHistory(buckets)
+        }
+    }
+    
+    private func renderAppUsageHistory(_ buckets: [HistoryBucket]) {
+        guard !self.appUsageHistoryRows.isEmpty else { return }
+        var known: [String: Network_App] = [:]
+        if let list = self.latestApps {
+            for app in list {
+                known[app.identifier] = app
+            }
+        }
+        let rows = AppUsageRow.aggregateAppUsage(buckets, hidden: self.hiddenApps, known: known)
+        
+        for (i, row) in self.appUsageHistoryRows.enumerated() {
+            if i < rows.count {
+                row.set(rows[i])
+            } else {
+                row.clear()
+            }
+        }
+    }
+    
+    // Rebuilds the top lists after the Top lists setting changed.
+    public func topListsUpdated() {
+        DispatchQueue.main.async(execute: {
+            guard self.contentLoaded else { return }
+            let mode = self.topListMode
+            self.processesSection?.isHidden = mode == "apps" || mode == "off" || self.numberOfProcesses == 0
+            self.topAppsSection?.isHidden = mode != "apps"
+            self.appUsageHistorySection?.isHidden = mode != "both" && mode != "apps"
+        })
     }
     
     public func numberOfProcessesUpdated() {
