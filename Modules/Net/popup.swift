@@ -66,7 +66,8 @@ internal class Popup: PopupWrapper {
     private var appsView: NSView? = nil
     private var appRows: [AppUsageRow] = []
     private let appUsageCache = PopupCache<[Network_App]>()
-    private let appUsageRows: Int = 10
+    // Six rows keep the popup below the screen height; the popup is already tall.
+    private let appUsageRows: Int = 6
     
     private var chart: NetworkChartView? = nil
     private var reverseOrderState: Bool = false
