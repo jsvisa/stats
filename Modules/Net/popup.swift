@@ -426,10 +426,11 @@ internal class Popup: PopupWrapper {
             }
         ))
         
-        self.localIPField = popupRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown")).1
+        self.localIPField = popupRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown"), valueClass: CopyableValueField.self).1
+        self.localIPField?.toolTip = localizedString("Click to copy")
         
-        let ipV4 = popupRow(view, title: "\(localizedString("Public IP")):", value: localizedString("Unknown"))
-        let ipV6 = popupRow(view, title: "\(localizedString("Public IP")):", value: localizedString("Unknown"))
+        let ipV4 = popupRow(view, title: "\(localizedString("Public IP")):", value: localizedString("Unknown"), valueClass: CopyableValueField.self)
+        let ipV6 = popupRow(view, title: "\(localizedString("Public IP")):", value: localizedString("Unknown"), valueClass: CopyableValueField.self)
         
         self.publicIPv4Field = ipV4.1
         self.publicIPv6Field = ipV6.1
@@ -439,6 +440,7 @@ internal class Popup: PopupWrapper {
         self.localIPField?.isSelectable = true
         self.publicIPv4Field?.isSelectable = true
         self.publicIPv6Field?.isSelectable = true
+        self.publicIPv6Field?.toolTip = localizedString("Click to copy")
         
         if let valueView = self.publicIPv6Field {
             valueView.font = NSFont.systemFont(ofSize: 7, weight: .semibold)
@@ -691,7 +693,7 @@ internal class Popup: PopupWrapper {
                     } else {
                         ip += " (\(cc))"
                     }
-                    self.publicIPv4Field?.toolTip = cc
+                    self.publicIPv4Field?.toolTip = [cc, localizedString("Click to copy")].joined(separator: " · ")
                 }
                 if self.publicIPv4Field?.stringValue != ip {
                     self.publicIPv4Field?.stringValue = ip

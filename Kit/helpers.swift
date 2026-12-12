@@ -263,7 +263,7 @@ public class LabelField: NSTextField {
 }
 
 public class ValueField: NSTextField {
-    public init(frame: NSRect = NSRect.zero, _ value: String = "", size: CGFloat = 13) {
+    public required init(frame: NSRect = NSRect.zero, _ value: String = "", size: CGFloat = 13) {
         super.init(frame: frame)
         
         self.isEditable = false
@@ -283,6 +283,28 @@ public class ValueField: NSTextField {
     
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+}
+
+// A value field that copies its text to the clipboard on click: pointing hand cursor and a brief
+// highlight as feedback. Only the first address token is copied, since rendered values may carry
+// flag emoji or country code decorations.
+public final class CopyableValueField: ValueField {
+    override public func mouseDown(with event: NSEvent) {
+        let value = self.stringValue.split(separator: " ").first.map(String.init) ?? self.stringValue
+        if !value.isEmpty {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(value, forType: .string)
+            self.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.25)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.backgroundColor = .clear
+            }
+        }
+    }
+    
+    override public func resetCursorRects() {
+        self.addCursorRect(self.bounds, cursor: .pointingHand)
     }
 }
 
@@ -422,7 +444,7 @@ public func separatorView(_ title: String, origin: NSPoint = NSPoint(x: 0, y: 0)
     return view
 }
 
-public func popupRow(_ view: NSView? = nil, title: String, value: String, multiline: Bool = false) -> (LabelField, ValueField, NSView) {
+public func popupRow(_ view: NSView? = nil, title: String, value: String, multiline: Bool = false, valueClass: ValueField.Type = ValueField.self) -> (LabelField, ValueField, NSView) {
     let lines: CGFloat = CGFloat(multiline ? value.filter { $0 == "\n" }.count + 1 : 1)
     let width = view?.frame.width ?? 0
     let height = multiline ? ((lines*16) + (22-16)): 22
@@ -431,7 +453,7 @@ public func popupRow(_ view: NSView? = nil, title: String, value: String, multil
     
     let labelWidth = title.widthOfString(usingFont: .systemFont(ofSize: 12, weight: .regular)) + 4
     let labelView: LabelField = LabelField(frame: NSRect(x: isRTL ? width - labelWidth : 0, y: ((22-16)/2) + ((lines-1)*16), width: labelWidth, height: 16), title)
-    let valueView: ValueField = ValueField(frame: NSRect(x: isRTL ? 0 : labelWidth, y: (22-16)/2, width: rowView.frame.width - labelWidth, height: multiline ? 16*lines : 16), value)
+    let valueView: ValueField = valueClass.init(frame: NSRect(x: isRTL ? 0 : labelWidth, y: (22-16)/2, width: rowView.frame.width - labelWidth, height: multiline ? 16*lines : 16), value)
     
     if multiline {
         valueView.cell?.usesSingleLineMode = false
@@ -546,7 +568,7 @@ public func previewBadgeRow(_ view: NSStackView?, title: String, status: Bool? =
     return badgeView
 }
 
-public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor? = nil, title: String = "", value: String = "") -> ValueField {
+public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor? = nil, title: String = "", value: String = "", valueClass: ValueField.Type = ValueField.self) -> ValueField {
     let row: NSStackView = NSStackView(frame: NSRect.zero)
     row.heightAnchor.constraint(equalToConstant: 22).isActive = true
     row.orientation = .horizontal
@@ -566,7 +588,7 @@ public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor?
     
     let labelView: LabelField = LabelField(title)
     labelView.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-    let valueView: ValueField = ValueField(value)
+    let valueView: ValueField = valueClass.init(value)
     valueView.font = NSFont.systemFont(ofSize: 12, weight: .regular)
     
     row.addArrangedSubview(labelView)

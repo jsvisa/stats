@@ -473,13 +473,16 @@ internal class Preview: PreviewWrapper {
         view.distribution = .fillEqually
         view.spacing = 2
         
-        self.localIPField = previewRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown"))
+        self.localIPField = previewRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown"), valueClass: CopyableValueField.self)
         self.localIPField?.isSelectable = true
-        self.publicIPv4Field = previewRow(view, title: "\(localizedString("Public IP")) (v4):", value: "")
+        self.localIPField?.toolTip = localizedString("Click to copy")
+        self.publicIPv4Field = previewRow(view, title: "\(localizedString("Public IP")) (v4):", value: "", valueClass: CopyableValueField.self)
         self.publicIPv4Field?.isSelectable = true
+        self.publicIPv4Field?.toolTip = localizedString("Click to copy")
         self.publicIPv4Field?.superview?.isHidden = true
-        self.publicIPv6Field = previewRow(view, title: "\(localizedString("Public IP")) (v6):", value: "")
+        self.publicIPv6Field = previewRow(view, title: "\(localizedString("Public IP")) (v6):", value: "", valueClass: CopyableValueField.self)
         self.publicIPv6Field?.isSelectable = true
+        self.publicIPv6Field?.toolTip = localizedString("Click to copy")
         self.publicIPv6Field?.superview?.isHidden = true
         self.dnsField = previewRow(view, title: "\(localizedString("DNS Server")):", value: localizedString("Unknown"))
         self.dnsField?.isSelectable = true
