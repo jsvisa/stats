@@ -124,6 +124,11 @@ class ApplicationSettings: NSStackView {
                 items: TemperatureUnits,
                 selected: self.temperatureUnitsValue
             )),
+            PreferencesRow(localizedString("History retention"), component: self.selectView(
+                action: #selector(self.toggleHistoryRetention),
+                items: HistoryRetentions,
+                selected: "\(Store.shared.int(key: DB.historyRetentionKey, defaultValue: DB.historyRetentionDefault))"
+            )),
             PreferencesRow(localizedString("Show icon in dock"), component: self.switchView(
                 action: #selector(self.toggleDock),
                 state: Store.shared.bool(key: "dockIcon", defaultValue: false)
@@ -382,6 +387,12 @@ class ApplicationSettings: NSStackView {
     @objc private func toggleTemperatureUnits(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         self.temperatureUnitsValue = key
+    }
+    
+    @objc private func toggleHistoryRetention(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String, let value = Int(key) else { return }
+        Store.shared.set(key: DB.historyRetentionKey, value: value)
+        DB.shared.historyRetentionChanged()
     }
     
     @objc private func toggleDock(_ sender: NSButton) {

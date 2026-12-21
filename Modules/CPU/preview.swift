@@ -90,7 +90,8 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(PreferencesSection([self.totalView()]))
         
         self.historyControl = PreviewHistoryControl(self.module, reader: LoadReader.self) { [weak self] history in
-            self?.loadLineChart?.setHistory(history, field: "usage")
+            // The history stores the whole reading, the same format as earlier versions.
+            self?.loadLineChart?.setHistory(history, points: history?.points(path: "/field:totalUsage"))
         }
         self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: self.historyControl, [self.historyView()]))
         

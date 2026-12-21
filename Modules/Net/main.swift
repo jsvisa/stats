@@ -75,7 +75,7 @@ enum WiFiLocationAuthorization: String, Codable {
     case notDetermined, denied, authorized
 }
 
-public struct Network_Usage: Codable, RemoteType, HistoryValues {
+public struct Network_Usage: Codable, RemoteType {
     var bandwidth: Bandwidth = Bandwidth()
     var total: Bandwidth = Bandwidth()
     var lastReset: Date? = Date()
@@ -91,10 +91,6 @@ public struct Network_Usage: Codable, RemoteType, HistoryValues {
     
     var wifiDetails: Network_wifi = Network_wifi()
     var wifiLocationAuthorization: WiFiLocationAuthorization?
-    
-    public var historyValues: [String: Double] {
-        ["upload": Double(self.bandwidth.upload), "download": Double(self.bandwidth.download)]
-    }
     
     mutating func reset() {
         self.bandwidth = Bandwidth()
@@ -121,6 +117,18 @@ public struct Network_Connectivity: Codable {
     var status: Bool = false
     var latency: Double = 0
     var jitter: Double = 0
+}
+
+// Per second speeds of one reading, stored in the history next to the transferred bytes.
+public struct Network_Rate: Codable {
+    var upload: Double
+    var download: Double
+}
+
+// One connectivity check in the history: online is 1 or 0, so its average is the share of time online.
+public struct Network_ConnectivityHistory: Codable {
+    var online: Double
+    var latency: Double?
 }
 
 public struct Network_Process: Codable, Process_p {
@@ -206,7 +214,7 @@ public class Network: Module {
             self.popupView.processCallback(list)
             self.previewView.processCallback(list)
         }
-        self.connectivityReader = ConnectivityReader(.network) { [weak self] value in
+        self.connectivityReader = ConnectivityReader(.network, history: true) { [weak self] value in
             self?.connectivityCallback(value)
         }
         

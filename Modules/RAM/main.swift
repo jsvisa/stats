@@ -12,7 +12,7 @@
 import Cocoa
 import Kit
 
-public struct RAM_Usage: Codable, RemoteType, HistoryValues {
+public struct RAM_Usage: Codable, RemoteType {
     var total: Double
     var used: Double
     var free: Double
@@ -33,13 +33,6 @@ public struct RAM_Usage: Codable, RemoteType, HistoryValues {
     
     public var usage: Double {
         get { Double((self.total - self.free) / self.total) }
-    }
-    
-    public var historyValues: [String: Double] {
-        var values = ["swap": self.swap.used]
-        if self.total > 0 { values["usage"] = self.usage }
-        if let percentage = self.pressure.percentage { values["pressure"] = Double(percentage)/100 }
-        return values
     }
     
     public func remote() -> String? {

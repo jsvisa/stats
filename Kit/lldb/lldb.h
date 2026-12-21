@@ -18,6 +18,7 @@
 
 -(bool)insert:(NSString *)key value:(NSString *)value;
 -(bool)insertMany:(NSDictionary<NSString *, NSString *> *)values;
+-(bool)insertMany:(NSDictionary<NSString *, NSString *> *)values deleteMany:(NSArray *)keys;
 
 -(NSString *)findOne:(NSString *)key;
 -(NSString *)findLast:(NSString *)prefix;
@@ -27,6 +28,7 @@
 -(bool)deleteOne:(NSString *)key;
 -(bool)deleteMany:(NSArray*)keys;
 -(bool)deleteBefore:(NSString *)prefix timestamp:(NSString *)timestamp;
+-(bool)deleteRange:(NSString *)start to:(NSString *)end;
 
 -(void)compactIfNeeded;
 -(void)close;

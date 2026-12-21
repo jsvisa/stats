@@ -22,6 +22,23 @@ internal class Preview: PreviewWrapper {
     private var chart: NetworkChartView? = nil
     private var grid: GridChartView? = nil
     private var historyControl: PreviewHistoryControl? = nil
+    private var historyGrid: GridChartView? = nil
+    private var historyGridFormatter = DateFormatter()
+    
+    private var historySection: PreferencesSection? = nil
+    private var connectivitySection: PreferencesSection? = nil
+    private var historyFields: [String: ValueField] = [:]
+    private var historyLabels: [String: NSTextField] = [:]
+    private var lastTraffic: (upload: HistorySummary.Traffic, download: HistorySummary.Traffic)? = nil
+    private var uptimeField: ValueField? = nil
+    private var averageLatencyField: ValueField? = nil
+    private var maximumLatencyField: ValueField? = nil
+    // The selected history, nil while Live is shown.
+    private var selectedHistory: PreviewHistory? = nil
+    private var historyRequest: Int = 0
+    private var liveSummaryMinute: Double? = nil
+    // Live shows the statistics of the last minutes stored in the history.
+    private let liveSummaryDuration: TimeInterval = 10*60
     
     private var downloadRow: BandwidthPreview? = nil
     private var uploadRow: BandwidthPreview? = nil
@@ -95,11 +112,15 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(PreferencesSection([self.usageView()]))
         
         self.historyControl = PreviewHistoryControl(self.module, reader: UsageReader.self) { [weak self] history in
-            self?.chart?.setHistory(history, upload: "upload", download: "download")
+            self?.historyChanged(history)
         }
-        self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: self.historyControl, [self.historyView()]))
+        let historySection = PreferencesSection(title: localizedString("Usage history"), accessory: self.historyControl, [self.historyView(), self.historySummaryView()])
+        self.historySection = historySection
+        self.addArrangedSubview(historySection)
         
-        self.addArrangedSubview(PreferencesSection(title: localizedString("Connectivity history"), [self.connectivityView()]))
+        let connectivitySection = PreferencesSection(title: localizedString("Connectivity history"), [self.connectivityView(), self.connectivitySummaryView()])
+        self.connectivitySection = connectivitySection
+        self.addArrangedSubview(connectivitySection)
         
         let splitView = NSStackView()
         splitView.orientation = .horizontal
@@ -118,6 +139,8 @@ internal class Preview: PreviewWrapper {
         
         if let value = self.latestUsage { self.renderUsage(value) }
         self.renderConnectivity(self.latestConnectivity)
+        self.liveSummaryMinute = nil
+        self.refreshLiveSummary()
         if let list = self.latestProcesses { self.renderProcesses(list) }
     }
     
@@ -128,6 +151,17 @@ internal class Preview: PreviewWrapper {
         self.chart = nil
         self.grid = nil
         self.historyControl = nil
+        self.historyGrid = nil
+        self.historySection = nil
+        self.connectivitySection = nil
+        self.historyFields = [:]
+        self.historyLabels = [:]
+        self.lastTraffic = nil
+        self.uptimeField = nil
+        self.averageLatencyField = nil
+        self.maximumLatencyField = nil
+        self.selectedHistory = nil
+        self.liveSummaryMinute = nil
         self.downloadRow = nil
         self.uploadRow = nil
         self.totalUploadField = nil
@@ -223,7 +257,193 @@ internal class Preview: PreviewWrapper {
         self.grid = grid
         view.addArrangedSubview(grid)
         
+        // Each history cell is colored by the share of time online: green online, orange partly, red offline.
+        let historyGrid = GridChartView()
+        historyGrid.isHidden = true
+        let formatter = self.historyGridFormatter
+        historyGrid.setToolTipFunc { v in
+            "\(formatter.string(from: v.ts)) · \(Preview.percent(v.value))"
+        }
+        self.historyGrid = historyGrid
+        view.addArrangedSubview(historyGrid)
+        
         return view
+    }
+    
+    // Applies the range selected in the usage history to the traffic chart, the statistics and the connectivity history.
+    private func historyChanged(_ history: PreviewHistory?) {
+        self.selectedHistory = history
+        self.historyRequest += 1
+        
+        guard let history else {
+            self.chart?.setHistory(nil, upload: nil, download: nil)
+            self.grid?.isHidden = false
+            self.historyGrid?.isHidden = true
+            self.liveSummaryMinute = nil
+            self.refreshLiveSummary()
+            return
+        }
+        
+        // Ranges show the traffic transferred per chart point instead of the speed.
+        let hours = Int(history.interval / 3600)
+        let suffix: String
+        if hours > 1 {
+            suffix = " / \(hours) \(localizedString("hours"))"
+        } else {
+            suffix = hours == 1 ? " / \(localizedString("hour"))" : " / \(Int(history.interval / 60)) \(localizedString("min"))"
+        }
+        self.chart?.setHistory(
+            history,
+            upload: history.points { $0.values["/field:bandwidth/field:upload"]?.sum },
+            download: history.points { $0.values["/field:bandwidth/field:download"]?.sum },
+            toolTip: { v in "\(Units(bytes: Int64(v.value)).getReadableMemory())\(suffix)" }
+        )
+        self.renderHistorySummary(history, history.buckets)
+        
+        self.grid?.isHidden = true
+        self.historyGrid?.isHidden = false
+        let request = self.historyRequest
+        DB.shared.loadHistory(key: "\(self.module.stringValue)@ConnectivityReader", from: history.start, to: Date(), interval: history.interval) { [weak self] list in
+            guard let self, self.historyRequest == request else { return }
+            var buckets: [Date: HistoryBucket] = [:]
+            list.forEach{ buckets[$0.timestamp] = $0 }
+            // Long ranges are grouped into fewer cells: 30d in 4 hour cells, 90d in 6 hour cells.
+            let size = history.hours == 720 ? 4 : history.hours == 2160 ? 2 : 1
+            self.historyGridFormatter.dateFormat = history.hours > 24 ? "dd/MM HH:mm" : "HH:mm"
+            let cells = HistorySummary.group(history.slots, buckets, size: size, path: "/field:online")
+            self.historyGrid?.setValues(cells.map{ cell in cell.value.map{ DoubleValue($0.average, at: cell.timestamp) } })
+            self.renderConnectivitySummary(history, list)
+        }
+    }
+    
+    // Live shows the statistics of the last minutes, refreshed once a minute when the history is persisted.
+    private func refreshLiveSummary() {
+        guard self.selectedHistory == nil, self.historySection != nil else { return }
+        let now = Date()
+        let minute = floor(now.timeIntervalSince1970 / 60)
+        guard self.liveSummaryMinute != minute else { return }
+        self.liveSummaryMinute = minute
+        let request = self.historyRequest
+        let from = now.addingTimeInterval(-self.liveSummaryDuration)
+        DB.shared.loadHistory(key: "\(self.module.stringValue)@UsageReader", from: from, to: now) { [weak self] list in
+            guard let self, self.historyRequest == request, self.selectedHistory == nil else { return }
+            self.renderHistorySummary(nil, list)
+        }
+        DB.shared.loadHistory(key: "\(self.module.stringValue)@ConnectivityReader", from: from, to: now) { [weak self] list in
+            guard let self, self.historyRequest == request, self.selectedHistory == nil else { return }
+            self.renderConnectivitySummary(nil, list)
+        }
+    }
+    
+    private func historySummaryView() -> NSView {
+        let view = NSStackView()
+        view.orientation = .horizontal
+        view.distribution = .fillEqually
+        view.alignment = .top
+        view.spacing = Constants.Settings.margin*2
+        
+        for (direction, color) in [("upload", self.uploadColor), ("download", self.downloadColor)] {
+            let column = NSStackView()
+            column.orientation = .vertical
+            column.distribution = .gravityAreas
+            column.spacing = 2
+            let title = direction == "upload" ? "Total upload" : "Total download"
+            self.historyFields["\(direction)/total"] = previewRow(column, color: color, title: "\(localizedString(title)):", value: "—")
+            self.historyFields["\(direction)/average"] = previewRow(column, title: "\(localizedString("Average")):", value: "—")
+            self.historyFields["\(direction)/minimum"] = previewRow(column, title: "\(localizedString("Min")):", value: "—")
+            self.historyFields["\(direction)/maximum"] = previewRow(column, title: "\(localizedString("Max")):", value: "—")
+            self.historyLabels["\(direction)/minimum"] = self.label(of: self.historyFields["\(direction)/minimum"])
+            self.historyLabels["\(direction)/maximum"] = self.label(of: self.historyFields["\(direction)/maximum"])
+            view.addArrangedSubview(column)
+        }
+        
+        return view
+    }
+    
+    private func renderHistorySummary(_ history: PreviewHistory?, _ buckets: [HistoryBucket]) {
+        let upload = HistorySummary.traffic(buckets, amount: "/field:bandwidth/field:upload", rate: "/field:rate/field:upload")
+        let download = HistorySummary.traffic(buckets, amount: "/field:bandwidth/field:download", rate: "/field:rate/field:download")
+        self.lastTraffic = (upload, download)
+        self.renderTraffic()
+        self.historySection?.setSubtitle(self.coverage(history, duration: [upload.duration, download.duration].compactMap{ $0 }.max()))
+    }
+    
+    private func renderTraffic() {
+        guard let traffic = self.lastTraffic else { return }
+        let speed: (Double?) -> String = { value in
+            value.map{ Units(bytes: Int64($0.rounded())).getReadableSpeed(base: self.base, unit: self.speedUnit) } ?? "—"
+        }
+        for (direction, value) in [("upload", traffic.upload), ("download", traffic.download)] {
+            self.historyFields["\(direction)/total"]?.stringValue = value.total.map{ Units(bytes: Int64($0.rounded())).getReadableMemory() } ?? "—"
+            self.historyFields["\(direction)/average"]?.stringValue = speed(value.average)
+            self.historyFields["\(direction)/minimum"]?.stringValue = speed(value.minimum)
+            self.historyFields["\(direction)/maximum"]?.stringValue = speed(value.maximum)
+            // Min and max only exist for samples recorded with their per second rate; say how much time they cover
+            // when it is less than the totals, e.g. right after upgrading from a version without it.
+            var scope = ""
+            if let duration = value.duration, (value.rateDuration ?? 0) < duration - 60 {
+                scope = " (\(value.rateDuration.map{ self.duration($0) } ?? "—"))"
+            }
+            self.historyLabels["\(direction)/minimum"]?.stringValue = "\(localizedString("Min"))\(scope):"
+            self.historyLabels["\(direction)/maximum"]?.stringValue = "\(localizedString("Max"))\(scope):"
+        }
+    }
+    
+    private func label(of field: ValueField?) -> NSTextField? {
+        field?.superview?.subviews.compactMap{ $0 as? NSTextField }.first{ $0 !== field }
+    }
+    
+    // Says which period the statistics cover: the last minutes for Live, otherwise the recorded time of the range.
+    private func coverage(_ history: PreviewHistory?, duration: TimeInterval?) -> String {
+        guard let history else {
+            return localizedString("Last 10 minutes")
+        }
+        guard let duration, duration > 0 else { return localizedString("No data") }
+        return localizedString("Recorded", self.duration(duration), history.title)
+    }
+    
+    private func duration(_ duration: TimeInterval) -> String {
+        let minutes = max(Int((duration / 60).rounded()), 1)
+        let days = minutes / (24*60)
+        let hours = (minutes % (24*60)) / 60
+        let value: String
+        if days > 0 {
+            value = hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+        } else if hours > 0 {
+            value = minutes % 60 > 0 ? "\(hours)h \(minutes % 60)m" : "\(hours)h"
+        } else {
+            value = "\(minutes)m"
+        }
+        return value
+    }
+    
+    private func connectivitySummaryView() -> NSView {
+        let view = NSStackView()
+        view.orientation = .horizontal
+        view.distribution = .fillEqually
+        view.spacing = Constants.Settings.margin*2
+        
+        self.uptimeField = previewRow(view, title: "\(localizedString("Uptime")):", value: "—")
+        self.averageLatencyField = previewRow(view, title: "\(localizedString("Average latency")):", value: "—")
+        self.maximumLatencyField = previewRow(view, title: "\(localizedString("Maximum latency")):", value: "—")
+        
+        return view
+    }
+    
+    private func renderConnectivitySummary(_ history: PreviewHistory?, _ buckets: [HistoryBucket]) {
+        let online = HistorySummary.statistic(buckets, path: "/field:online")
+        let latency = HistorySummary.statistic(buckets, path: "/field:latency")
+        self.uptimeField?.stringValue = online.map{ Preview.percent($0.average) } ?? "—"
+        self.averageLatencyField?.stringValue = latency.map{ "\(Int($0.average.rounded())) ms" } ?? "—"
+        self.maximumLatencyField?.stringValue = latency.map{ "\(Int($0.maximum.rounded())) ms" } ?? "—"
+        self.connectivitySection?.setSubtitle(self.coverage(history, duration: online?.duration))
+    }
+    
+    // Rounds down, so a short outage never reads as 100%.
+    private static func percent(_ value: Double) -> String {
+        let value = min(max(value, 0), 1) * 100
+        guard value < 100 else { return "100%" }
+        return String(format: "%.1f%%", floor(value * 10) / 10)
     }
     
     private func detailsView() -> NSView {
@@ -346,6 +566,7 @@ internal class Preview: PreviewWrapper {
             self.chartHistory.append(upload: Double(value.bandwidth.upload), download: Double(value.bandwidth.download), at: date)
             self.chart?.historyUpdated()
             self.historyControl?.updateHistory()
+            self.refreshLiveSummary()
             guard self.contentLoaded else { return }
             self.renderUsage(value)
         })
@@ -484,6 +705,7 @@ internal class Preview: PreviewWrapper {
             chart.setBase(self.base)
             chart.setSpeedUnit(self.speedUnit)
         }
+        self.renderTraffic()
     }
     
     public func connectivityCallback(_ value: Network_Connectivity?) {

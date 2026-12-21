@@ -529,6 +529,8 @@ public class PreviewHistoryControl: NSSegmentedControl {
     private let readerKey: String
     private let callback: (PreviewHistory?) -> Void
     private var history: PreviewHistory?
+    private var loadedMinute: Double?
+    private var request: Int = 0
     
     public init(_ module: ModuleType, reader: AnyClass, callback: @escaping (PreviewHistory?) -> Void) {
         self.key = "\(module.stringValue)_previewRange"
@@ -545,6 +547,7 @@ public class PreviewHistoryControl: NSSegmentedControl {
             self.setTag(Int(item.key) ?? 0, forSegment: i)
         }
         if !self.selectSegment(withTag: range) { self.selectedSegment = 0 }
+        self.applyRetention()
         self.controlSize = .small
         self.target = self
         self.action = #selector(self.changeRange)
@@ -558,7 +561,23 @@ public class PreviewHistoryControl: NSSegmentedControl {
     
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if self.window != nil, self.applyRetention() {
+            self.history = nil
+            self.callback(nil)
+        }
         self.updateHistory()
+    }
+    
+    // Ranges longer than the history retention have no data and are disabled; a selected one falls back to Live.
+    @discardableResult
+    private func applyRetention() -> Bool {
+        let retention = DB.shared.historyRetention
+        for (i, item) in PreviewRanges.enumerated() {
+            self.setEnabled(Double(Int(item.key) ?? 0) * 3600 <= retention, forSegment: i)
+        }
+        guard Double(self.selectedTag()) * 3600 > retention else { return false }
+        self.selectedSegment = 0
+        return true
     }
     
     @objc private func changeRange() {
@@ -573,15 +592,23 @@ public class PreviewHistoryControl: NSSegmentedControl {
         guard hours > 0, self.window != nil, !self.isHiddenOrHasHiddenAncestor else { return }
         
         let now = Date()
+        let minute = floor(now.timeIntervalSince1970 / 60)
         var history = PreviewHistory(hours: hours, now: now)
-        if self.history?.start == history.start {
+        // History is persisted once a minute, so long ranges with the same start are reloaded every minute too.
+        if self.history?.start == history.start && self.loadedMinute == minute {
             if refresh { self.callback(self.history) }
             return
         }
         if self.history == nil { self.callback(history) }
+        if self.history?.start == history.start, let buckets = self.history?.buckets {
+            history.buckets = buckets
+        }
         self.history = history
-        DB.shared.loadHistory(key: self.readerKey, from: history.start, to: now) { [weak self] buckets in
-            guard let self, self.history?.start == history.start else { return }
+        self.loadedMinute = minute
+        self.request += 1
+        let request = self.request
+        DB.shared.loadHistory(key: self.readerKey, from: history.start, to: now, interval: history.interval) { [weak self] buckets in
+            guard let self, self.request == request, self.history?.start == history.start else { return }
             history.buckets = buckets
             self.history = history
             self.callback(history)

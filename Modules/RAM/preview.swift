@@ -73,9 +73,14 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(PreferencesSection([self.usageView()]))
         
         self.historyControl = PreviewHistoryControl(self.module, reader: UsageReader.self) { [weak self] history in
-            self?.loadLineChart?.setHistory(history, field: "usage")
-            self?.pressureLineChart?.setHistory(history, field: "pressure")
-            self?.swapLineChart?.setHistory(history, field: "swap")
+            // The history stores the whole reading, the same format as earlier versions.
+            self?.loadLineChart?.setHistory(history, points: history?.points { bucket in
+                guard let total = bucket.values["/field:total"]?.average, total > 0,
+                      let free = bucket.values["/field:free"]?.average else { return nil }
+                return (total - free) / total
+            })
+            self?.pressureLineChart?.setHistory(history, points: history?.points { $0.values["/field:pressure/field:percentage"].map{ $0.average / 100 } })
+            self?.swapLineChart?.setHistory(history, points: history?.points(path: "/field:swap/field:used"))
         }
         self.addArrangedSubview(PreferencesSection(title: localizedString("Usage history"), accessory: self.historyControl, [self.historyView()]))
         

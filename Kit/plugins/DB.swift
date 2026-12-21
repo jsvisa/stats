@@ -17,18 +17,21 @@ public struct HistoryStatistic: Codable {
     public var maximum: Double
     public var count: Int
     public var duration: TimeInterval
+    // Sum of the sampled values, kept exact across merges (e.g. transferred bytes per bucket).
+    public var sum: Double?
     
-    public init(average: Double, minimum: Double, maximum: Double, count: Int, duration: TimeInterval) {
+    public init(average: Double, minimum: Double, maximum: Double, count: Int, duration: TimeInterval, sum: Double? = nil) {
         self.average = average
         self.minimum = minimum
         self.maximum = maximum
         self.count = count
         self.duration = duration
+        self.sum = sum
     }
     
     var isValid: Bool {
         self.average.isFinite && self.minimum.isFinite && self.maximum.isFinite && self.minimum <= self.maximum &&
-        self.count >= 1 && self.duration.isFinite && self.duration > 0
+        self.count >= 1 && self.duration.isFinite && self.duration > 0 && (self.sum?.isFinite ?? true)
     }
     
     mutating func merge(_ value: HistoryStatistic) {
@@ -38,6 +41,25 @@ public struct HistoryStatistic: Codable {
         self.maximum = max(self.maximum, value.maximum)
         self.count += value.count
         self.duration = duration
+        if let sum = self.sum, let other = value.sum {
+            self.sum = sum + other
+        } else {
+            self.sum = nil
+        }
+    }
+
+    // Combines statistics of several buckets: the average is weighted by duration, min and max stay true extremes
+    // and the sum stays exact. Returns nil when no bucket has a value.
+    public static func combine(_ list: [HistoryStatistic]) -> HistoryStatistic? {
+        var result: HistoryStatistic? = nil
+        for value in list where value.isValid {
+            if result == nil {
+                result = value
+            } else {
+                result?.merge(value)
+            }
+        }
+        return result
     }
 }
 
@@ -52,6 +74,10 @@ public struct HistoryBucket: Codable {
         self.recordedAt = recordedAt
         self.snapshot = snapshot
         self.values = values
+    }
+    
+    func rebased(to timestamp: Date) -> HistoryBucket {
+        HistoryBucket(timestamp: timestamp, recordedAt: self.recordedAt, snapshot: self.snapshot, values: self.values)
     }
     
     var isValid: Bool {
@@ -74,6 +100,76 @@ public struct HistoryBucket: Codable {
     }
 }
 
+// Encodes a value with one extra field next to its own fields, e.g. a derived rate stored in the history.
+public struct HistoryExtendedValue<Base: Encodable, Extra: Encodable>: Encodable {
+    private struct Key: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    public let base: Base
+    public let key: String
+    public let extra: Extra
+
+    public init(_ base: Base, key: String, extra: Extra) {
+        self.base = base
+        self.key = key
+        self.extra = extra
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try self.base.encode(to: encoder)
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(self.extra, forKey: Key(stringValue: self.key))
+    }
+}
+
+public enum HistorySummary {
+    // All samples of `path` within the buckets combined into one statistic, nil when there are none.
+    public static func statistic(_ buckets: [HistoryBucket], path: String) -> HistoryStatistic? {
+        HistoryStatistic.combine(buckets.compactMap{ $0.values[path] })
+    }
+
+    // Totals and per-second speeds of a transferred amount.
+    // `amount` is the amount transferred per sample, `rate` the same sample divided by its duration.
+    public struct Traffic {
+        // Exact sum of the recorded amounts.
+        public let total: Double?
+        // Total divided by the recorded time of the amount, so gaps without samples do not lower it.
+        public let average: Double?
+        // Slowest and fastest single sample. Only samples that stored the rate count, so history recorded
+        // before the rate was added has no extremes instead of estimated ones.
+        public let minimum: Double?
+        public let maximum: Double?
+        // Time covered by the recorded samples, and by the samples with a rate.
+        public let duration: TimeInterval?
+        public let rateDuration: TimeInterval?
+    }
+
+    public static func traffic(_ buckets: [HistoryBucket], amount: String, rate: String) -> Traffic {
+        let amount = self.statistic(buckets, path: amount)
+        let rate = self.statistic(buckets, path: rate)
+        let total = amount?.sum
+        var average: Double? = nil
+        if let total, let duration = amount?.duration, duration > 0 {
+            average = total / duration
+        }
+        return Traffic(total: total, average: average, minimum: rate?.minimum, maximum: rate?.maximum, duration: amount?.duration, rateDuration: rate?.duration)
+    }
+
+    // Groups consecutive slots into one cell, e.g. hours into days. Missing buckets are skipped,
+    // a cell without any bucket is nil.
+    public static func group(_ slots: [Date], _ buckets: [Date: HistoryBucket], size: Int, path: String) -> [(timestamp: Date, value: HistoryStatistic?)] {
+        let size = max(size, 1)
+        return stride(from: 0, to: slots.count, by: size).map { index in
+            let list = slots[index..<min(index + size, slots.count)].compactMap{ buckets[$0]?.values[path] }
+            return (slots[index], HistoryStatistic.combine(list))
+        }
+    }
+}
+
 public class DB {
     public static let shared = DB()
     
@@ -83,11 +179,19 @@ public class DB {
     private var compactionTimer: DispatchSourceTimer?
     
     private let historyQueue = DispatchQueue(label: "eu.exelban.db.history")
-    private let historyRetention: TimeInterval = 24*60*60
+    // Minute buckets are kept for this period, older history is rolled up into hourly buckets.
+    private let historyDetailedPeriod: TimeInterval = 24*60*60
+    public var historyRetention: TimeInterval {
+        TimeInterval(max(Store.shared.int(key: DB.historyRetentionKey, defaultValue: DB.historyRetentionDefault), 1)) * 24*60*60
+    }
     private var historyTimer: DispatchSourceTimer?
     // Only unsaved samples are kept in memory; stored history is merged when reading or saving.
     private var historyBuckets: [String: [Date: HistoryBucket]] = [:]
+    private var historyKeys: Set<String>?
     private var lastHistoryCleanup: Date?
+    
+    public static let historyRetentionKey: String = "history_retention"
+    public static let historyRetentionDefault: Int = 30
     
     public var _writeTS: [String: Date] = [:]
     public var writeTS: [String: Date] {
@@ -101,12 +205,12 @@ public class DB {
         set { self.queue.sync { self._values = newValue } }
     }
     
-    init() {
+    init(paths: [URL]? = nil) {
         let fileManager = FileManager.default
         let supportPath = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("Stats")
         let tmpPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Stats")
         
-        for path in [supportPath, tmpPath] {
+        for path in paths ?? [supportPath, tmpPath] {
             try? fileManager.createDirectory(at: path, withIntermediateDirectories: true, attributes: nil)
             if let lldb = LLDB(path.appendingPathComponent("lldb").path) {
                 self.lldb = lldb
@@ -165,12 +269,14 @@ public class DB {
             var start = max(at.addingTimeInterval(-min(duration, self.historyRetention)), cutoff)
             guard start < at else { return }
             
+            self.historyKeys?.insert(key)
             while start < at {
                 let timestamp = self.historyMinute(start)
                 let end = min(timestamp.addingTimeInterval(60), at)
-                let duration = end.timeIntervalSince(start)
+                let part = end.timeIntervalSince(start)
+                let share = part / duration
                 
-                let statistics = values.mapValues{ HistoryStatistic(average: $0, minimum: $0, maximum: $0, count: 1, duration: duration) }
+                let statistics = values.mapValues{ HistoryStatistic(average: $0, minimum: $0, maximum: $0, count: 1, duration: part, sum: $0 * share) }
                 let bucket = HistoryBucket(timestamp: timestamp, recordedAt: at, snapshot: snapshot, values: statistics)
                 if self.historyBuckets[key]?[timestamp] != nil {
                     self.historyBuckets[key]?[timestamp]?.merge(bucket)
@@ -182,9 +288,10 @@ public class DB {
         }
     }
     
-    public func loadHistory(key: String, from: Date, to: Date, completion: @escaping ([HistoryBucket]) -> Void) {
+    // Buckets are aggregated into `interval` seconds; history older than one day is only available hourly.
+    public func loadHistory(key: String, from: Date, to: Date, interval: TimeInterval = 60, completion: @escaping ([HistoryBucket]) -> Void) {
         self.historyQueue.async {
-            guard from.timeIntervalSince1970.isFinite, to.timeIntervalSince1970.isFinite, from < to else {
+            guard from.timeIntervalSince1970.isFinite, to.timeIntervalSince1970.isFinite, from < to, interval.isFinite, interval >= 60 else {
                 DispatchQueue.main.async { completion([]) }
                 return
             }
@@ -194,12 +301,18 @@ public class DB {
                 DispatchQueue.main.async { completion([]) }
                 return
             }
-            var values = self.load(key: key, from: start, to: end) ?? [:]
-            for (timestamp, bucket) in self.historyBuckets[key] ?? [:] where timestamp.timeIntervalSinceReferenceDate >= start.timeIntervalSinceReferenceDate && timestamp < end {
+            var buckets: [HistoryBucket] = []
+            buckets += (self.load(key: key, from: self.historyHour(start), to: end, hourly: true) ?? [:]).values
+            buckets += (self.load(key: key, from: start, to: end) ?? [:]).values
+            buckets += (self.historyBuckets[key] ?? [:]).values.filter{ $0.timestamp.timeIntervalSinceReferenceDate >= start.timeIntervalSinceReferenceDate && $0.timestamp < end }
+            
+            var values: [Date: HistoryBucket] = [:]
+            for bucket in buckets {
+                let timestamp = Date(timeIntervalSince1970: floor(bucket.timestamp.timeIntervalSince1970 / interval) * interval)
                 if values[timestamp] != nil {
                     values[timestamp]?.merge(bucket)
                 } else {
-                    values[timestamp] = bucket
+                    values[timestamp] = bucket.rebased(to: timestamp)
                 }
             }
             let result = values.values.sorted{ $0.timestamp < $1.timestamp }
@@ -209,12 +322,24 @@ public class DB {
     
     public func flush() {
         self.historyQueue.sync {
-            self.persistHistory()
+            self.persistHistory(completedOnly: false, cleanup: false)
+        }
+    }
+    
+    // Applies a changed retention without waiting for the next scheduled cleanup.
+    public func historyRetentionChanged() {
+        self.historyQueue.async {
+            self.lastHistoryCleanup = nil
+            self.cleanupHistory()
         }
     }
     
     private func historyMinute(_ date: Date) -> Date {
         Date(timeIntervalSince1970: floor(date.timeIntervalSince1970 / 60) * 60)
+    }
+    
+    private func historyHour(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970 / 3600) * 3600)
     }
     
     private func historyValues(_ object: Any, path: String, values: inout [String: Double]) {
@@ -260,12 +385,16 @@ public class DB {
         return nil
     }
     
-    private func persistHistory() {
-        self.cleanupHistory()
+    // The current minute stays in memory until it is complete, so it is not rewritten on every tick.
+    private func persistHistory(completedOnly: Bool = true, cleanup: Bool = true) {
+        if cleanup {
+            self.cleanupHistory()
+        }
         var values: [String: [HistoryBucket]] = [:]
+        let current = self.historyMinute(Date())
         
         for (key, list) in self.historyBuckets {
-            for (timestamp, value) in list {
+            for (timestamp, value) in list where !completedOnly || timestamp < current {
                 guard let stored = self.load(key: key, from: timestamp, to: timestamp.addingTimeInterval(60)),
                       stored.keys.allSatisfy({ $0 == timestamp }) else { continue }
                 var bucket = value
@@ -302,9 +431,49 @@ public class DB {
         if let lastCleanup = self.lastHistoryCleanup, now.timeIntervalSinceReferenceDate >= lastCleanup.timeIntervalSinceReferenceDate, now.timeIntervalSince(lastCleanup) < 15*60 {
             return
         }
-        if self.prune(before: cutoff) {
-            self.lastHistoryCleanup = now
+        // A failed step is retried on the next scheduled cleanup instead of every minute.
+        self.lastHistoryCleanup = now
+        let discovered = self.historyKeys == nil
+        if discovered {
+            self.historyKeys = self.storedHistoryKeys()
         }
+        self.rollupHistory(now: now, cutoff: cutoff)
+        self.prune(before: cutoff, all: discovered)
+    }
+    
+    // Moves complete hours older than the detailed period from minute buckets into hourly buckets.
+    private func rollupHistory(now: Date, cutoff: Date) {
+        let boundary = self.historyHour(now.addingTimeInterval(-self.historyDetailedPeriod))
+        guard cutoff < boundary else { return }
+        
+        for key in self.historyKeys ?? [] {
+            guard let minutes = self.load(key: key, from: cutoff, to: boundary),
+                  let first = minutes.keys.min(), let last = minutes.keys.max(),
+                  var hours = self.load(key: key, from: self.historyHour(first), to: self.historyHour(last).addingTimeInterval(3600), hourly: true) else { continue }
+            for bucket in minutes.values {
+                let timestamp = self.historyHour(bucket.timestamp)
+                if hours[timestamp] != nil {
+                    hours[timestamp]?.merge(bucket)
+                } else {
+                    hours[timestamp] = bucket.rebased(to: timestamp)
+                }
+            }
+            let prefix = self.historyPrefix(key)
+            let removed = minutes.keys.compactMap{ self.historyTimestamp($0).map{ "\(prefix)\($0)" } }
+            _ = self.save([key: Array(hours.values)], hourly: true, remove: removed)
+        }
+    }
+    
+    private func storedHistoryKeys() -> Set<String> {
+        var keys: Set<String> = []
+        for prefix in ["history@v2@", "history@v2h@"] {
+            for name in (self.lldb?.keys(prefix) as? [String]) ?? [] {
+                let parts = name.dropFirst(prefix.count).split(separator: "@")
+                guard parts.count == 2, let data = Data(base64Encoded: String(parts[0])), let key = String(data: data, encoding: .utf8) else { continue }
+                keys.insert(key)
+            }
+        }
+        return keys
     }
     
     private func startHistoryTimer() {
@@ -353,8 +522,8 @@ public class DB {
         self.lldb?.deleteMany(toDeleteKeys)
     }
     
-    private func historyPrefix(_ key: String) -> String {
-        "history@v2@\(Data(key.utf8).base64EncodedString())@"
+    private func historyPrefix(_ key: String, hourly: Bool = false) -> String {
+        "history@\(hourly ? "v2h" : "v2")@\(Data(key.utf8).base64EncodedString())@"
     }
     
     private func historyTimestamp(_ date: Date) -> String? {
@@ -363,8 +532,8 @@ public class DB {
         return String(format: "%020llu", timestamp)
     }
     
-    private func load(key: String, from: Date, to: Date) -> [Date: HistoryBucket]? {
-        let prefix = self.historyPrefix(key)
+    private func load(key: String, from: Date, to: Date, hourly: Bool = false) -> [Date: HistoryBucket]? {
+        let prefix = self.historyPrefix(key, hourly: hourly)
         guard let start = self.historyTimestamp(from), let end = self.historyTimestamp(to) else { return nil }
         guard let values = self.lldb?.findRange(
             prefix,
@@ -386,10 +555,10 @@ public class DB {
         return buckets
     }
     
-    private func save(_ buckets: [String: [HistoryBucket]]) -> Bool {
+    private func save(_ buckets: [String: [HistoryBucket]], hourly: Bool = false, remove: [String] = []) -> Bool {
         var values: [String: String] = [:]
         for (key, list) in buckets {
-            let prefix = self.historyPrefix(key)
+            let prefix = self.historyPrefix(key, hourly: hourly)
             for bucket in list {
                 guard bucket.isValid,
                       let timestamp = self.historyTimestamp(bucket.timestamp),
@@ -398,12 +567,24 @@ public class DB {
                 values["\(prefix)\(timestamp)"] = value
             }
         }
-        guard !values.isEmpty else { return true }
-        return self.lldb?.insertMany(values) ?? false
+        guard !values.isEmpty || !remove.isEmpty else { return true }
+        guard !remove.isEmpty else { return self.lldb?.insertMany(values) ?? false }
+        return self.lldb?.insertMany(values, deleteMany: remove) ?? false
     }
     
-    private func prune(before: Date) -> Bool {
-        guard let timestamp = self.historyTimestamp(before) else { return false }
-        return self.lldb?.delete(before: "history@", timestamp: timestamp) ?? false
+    // Hourly buckets are kept while any part of their hour is within the retention.
+    // The full scan runs once per launch, later cleanups only touch the expired range of each known key.
+    private func prune(before: Date, all: Bool) {
+        let hour = self.historyHour(before)
+        guard let minuteTimestamp = self.historyTimestamp(before), let hourTimestamp = self.historyTimestamp(hour) else { return }
+        if all {
+            _ = self.lldb?.delete(before: "history@", timestamp: hourTimestamp)
+        }
+        for key in self.historyKeys ?? [] {
+            let minutes = self.historyPrefix(key)
+            let hours = self.historyPrefix(key, hourly: true)
+            _ = self.lldb?.deleteRange(minutes, to: "\(minutes)\(minuteTimestamp)")
+            _ = self.lldb?.deleteRange(hours, to: "\(hours)\(hourTimestamp)")
+        }
     }
 }

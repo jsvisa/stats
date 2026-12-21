@@ -66,6 +66,13 @@ public let TemperatureUnits: [KeyValue_t] = [
     KeyValue_t(key: "fahrenheit", value: "Fahrenheit", additional: UnitTemperature.fahrenheit)
 ]
 
+public let HistoryRetentions: [KeyValue_t] = [
+    KeyValue_t(key: "1", value: "1 day"),
+    KeyValue_t(key: "7", value: "7 days"),
+    KeyValue_t(key: "30", value: "30 days"),
+    KeyValue_t(key: "90", value: "90 days")
+]
+
 public let CombinedModulesSpacings: [KeyValue_t] = [
     KeyValue_t(key: "none", value: "None"),
     KeyValue_t(key: "1", value: "1", additional: 1),
@@ -402,7 +409,10 @@ internal let PreviewRanges: [KeyValue_t] = [
     KeyValue_t(key: "1", value: "1h"),
     KeyValue_t(key: "6", value: "6h"),
     KeyValue_t(key: "12", value: "12h"),
-    KeyValue_t(key: "24", value: "24h")
+    KeyValue_t(key: "24", value: "24h"),
+    KeyValue_t(key: "168", value: "7d"),
+    KeyValue_t(key: "720", value: "30d"),
+    KeyValue_t(key: "2160", value: "90d")
 ]
 
 public struct SizeUnit: KeyValue_p, Equatable {
