@@ -73,6 +73,15 @@ internal class Preview: PreviewWrapper {
     
     private var processes: ProcessesView? = nil
     private var processesSection: PreferencesSection? = nil
+    private var topAppsRows: [AppUsageRow] = []
+    private var topAppsSection: PreferencesSection? = nil
+    private var latestApps: [Network_App]? = nil
+    private var topListMode: String {
+        Store.shared.string(key: "\(self.module.stringValue)_topList", defaultValue: "both")
+    }
+    private var hiddenApps: Set<String> {
+        Set(Store.shared.array(key: "\(self.module.stringValue)_appUsageHidden", defaultValue: []) as? [String] ?? [])
+    }
     
     private var numberOfProcesses: Int {
         Store.shared.int(key: "\(self.module.stringValue)_processes", defaultValue: 8)
@@ -136,18 +145,22 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(PreferencesSection(title: localizedString("Address"), [self.addressesView()]))
         
         self.addArrangedSubview(self.topProcesses())
+        self.addArrangedSubview(self.topApps())
         
         if let value = self.latestUsage { self.renderUsage(value) }
         self.renderConnectivity(self.latestConnectivity)
         self.liveSummaryMinute = nil
         self.refreshLiveSummary()
         if let list = self.latestProcesses { self.renderProcesses(list) }
+        self.renderTopApps()
     }
     
     public override func unloadContent() {
         self.processes?.setLock(false)
         self.arrangedSubviews.forEach { self.removeArrangedSubview($0) }
         self.subviews.forEach { $0.removeFromSuperview() }
+        self.topAppsRows = []
+        self.topAppsSection = nil
         self.chart = nil
         self.grid = nil
         self.historyControl = nil
@@ -510,13 +523,16 @@ internal class Preview: PreviewWrapper {
         view.distribution = .fillEqually
         view.spacing = 2
         
-        self.localIPField = previewRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown"))
+        self.localIPField = previewRow(view, title: "\(localizedString("Local IP")):", value: localizedString("Unknown"), valueClass: CopyableValueField.self)
         self.localIPField?.isSelectable = true
-        self.publicIPv4Field = previewRow(view, title: "\(localizedString("Public IP")) (v4):", value: "")
+        self.localIPField?.toolTip = localizedString("Click to copy")
+        self.publicIPv4Field = previewRow(view, title: "\(localizedString("Public IP")) (v4):", value: "", valueClass: CopyableValueField.self)
         self.publicIPv4Field?.isSelectable = true
+        self.publicIPv4Field?.toolTip = localizedString("Click to copy")
         self.publicIPv4Field?.superview?.isHidden = true
-        self.publicIPv6Field = previewRow(view, title: "\(localizedString("Public IP")) (v6):", value: "")
+        self.publicIPv6Field = previewRow(view, title: "\(localizedString("Public IP")) (v6):", value: "", valueClass: CopyableValueField.self)
         self.publicIPv6Field?.isSelectable = true
+        self.publicIPv6Field?.toolTip = localizedString("Click to copy")
         self.publicIPv6Field?.superview?.isHidden = true
         self.dnsField = previewRow(view, title: "\(localizedString("DNS Server")):", value: localizedString("Unknown"))
         self.dnsField?.isSelectable = true
@@ -533,10 +549,62 @@ internal class Preview: PreviewWrapper {
         self.processes = view
         
         let section = PreferencesSection(title: localizedString("Top processes"), [view])
-        section.isHidden = self.numberOfProcesses == 0
+        section.isHidden = self.numberOfProcesses == 0 || self.topListMode == "apps" || self.topListMode == "off"
         self.processesSection = section
         
         return section
+    }
+    
+    // Live per-app rates, shown instead of Top processes when the Top lists setting picks apps.
+    private func topApps() -> NSView {
+        let container: NSStackView = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 0
+        container.addArrangedSubview(AppUsageRow.header(downloadColor: self.downloadColor, uploadColor: self.uploadColor))
+        self.topAppsRows = []
+        for _ in 0..<6 {
+            let row = AppUsageRow()
+            self.topAppsRows.append(row)
+            container.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+        }
+        container.addArrangedSubview(NSView()) // trailing filler keeps the rows at their height
+        
+        let section = PreferencesSection(title: localizedString("Top apps"), [container])
+        section.isHidden = self.topListMode != "apps"
+        self.topAppsSection = section
+        
+        return section
+    }
+    
+    public func appUsageCallback(_ list: [Network_App]?) {
+        self.latestApps = list
+        self.renderTopApps()
+    }
+    
+    private func renderTopApps() {
+        guard !self.topAppsRows.isEmpty else { return }
+        let hidden = self.hiddenApps
+        var filled = 0
+        for app in self.latestApps ?? [] where !hidden.contains(app.identifier) {
+            guard filled < self.topAppsRows.count else { break }
+            self.topAppsRows[filled].set(app, rates: true)
+            filled += 1
+        }
+        for i in filled..<self.topAppsRows.count {
+            self.topAppsRows[i].clear()
+        }
+    }
+    
+    // Rebuilds the top lists after the Top lists setting changed.
+    public func topListsUpdated() {
+        DispatchQueue.main.async(execute: {
+            guard self.contentLoaded else { return }
+            let mode = self.topListMode
+            self.processesSection?.isHidden = mode == "apps" || mode == "off" || self.numberOfProcesses == 0
+            self.topAppsSection?.isHidden = mode != "apps"
+        })
     }
     
     public func numberOfProcessesUpdated() {

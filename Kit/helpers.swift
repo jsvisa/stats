@@ -264,7 +264,7 @@ public class LabelField: NSTextField {
 }
 
 public class ValueField: NSTextField {
-    public init(frame: NSRect = NSRect.zero, _ value: String = "", size: CGFloat = 13) {
+    public required init(frame: NSRect = NSRect.zero, _ value: String = "", size: CGFloat = 13) {
         super.init(frame: frame)
         
         self.isEditable = false
@@ -284,6 +284,30 @@ public class ValueField: NSTextField {
     
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+}
+
+// A value field that copies its text to the clipboard on click: pointing hand cursor and a brief
+// highlight as feedback. Only the first address token is copied, since rendered values may carry
+// flag emoji or country code decorations.
+public final class CopyableValueField: ValueField {
+    override public func mouseDown(with event: NSEvent) {
+        // Multiline values (e.g. the wrapped IPv6) collapse to a single address token first.
+        let flattened = self.stringValue.replacingOccurrences(of: "\n", with: "")
+        let value = flattened.split(separator: " ").first.map(String.init) ?? flattened
+        if !value.isEmpty {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(value, forType: .string)
+            self.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.25)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.backgroundColor = .clear
+            }
+        }
+    }
+    
+    override public func resetCursorRects() {
+        self.addCursorRect(self.bounds, cursor: .pointingHand)
     }
 }
 
@@ -423,7 +447,7 @@ public func separatorView(_ title: String, origin: NSPoint = NSPoint(x: 0, y: 0)
     return view
 }
 
-public func popupRow(_ view: NSView? = nil, title: String, value: String, multiline: Bool = false) -> (LabelField, ValueField, NSView) {
+public func popupRow(_ view: NSView? = nil, title: String, value: String, multiline: Bool = false, valueClass: ValueField.Type = ValueField.self) -> (LabelField, ValueField, NSView) {
     let lines: CGFloat = CGFloat(multiline ? value.filter { $0 == "\n" }.count + 1 : 1)
     let width = view?.frame.width ?? 0
     let height = multiline ? ((lines*16) + (22-16)): 22
@@ -432,7 +456,7 @@ public func popupRow(_ view: NSView? = nil, title: String, value: String, multil
     
     let labelWidth = title.widthOfString(usingFont: .systemFont(ofSize: 12, weight: .regular)) + 4
     let labelView: LabelField = LabelField(frame: NSRect(x: isRTL ? width - labelWidth : 0, y: ((22-16)/2) + ((lines-1)*16), width: labelWidth, height: 16), title)
-    let valueView: ValueField = ValueField(frame: NSRect(x: isRTL ? 0 : labelWidth, y: (22-16)/2, width: rowView.frame.width - labelWidth, height: multiline ? 16*lines : 16), value)
+    let valueView: ValueField = valueClass.init(frame: NSRect(x: isRTL ? 0 : labelWidth, y: (22-16)/2, width: rowView.frame.width - labelWidth, height: multiline ? 16*lines : 16), value)
     
     if multiline {
         valueView.cell?.usesSingleLineMode = false
@@ -639,7 +663,7 @@ public func previewBadgeRow(_ view: NSStackView?, title: String, status: Bool? =
     return badgeView
 }
 
-public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor? = nil, title: String = "", value: String = "") -> ValueField {
+public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor? = nil, title: String = "", value: String = "", valueClass: ValueField.Type = ValueField.self) -> ValueField {
     let row: NSStackView = NSStackView(frame: NSRect.zero)
     row.heightAnchor.constraint(equalToConstant: 22).isActive = true
     row.orientation = .horizontal
@@ -659,7 +683,7 @@ public func previewRow(_ view: NSStackView?, space: Bool = true, color: NSColor?
     
     let labelView: LabelField = LabelField(title)
     labelView.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-    let valueView: ValueField = ValueField(value)
+    let valueView: ValueField = valueClass.init(value)
     valueView.font = NSFont.systemFont(ofSize: 12, weight: .regular)
     
     row.addArrangedSubview(labelView)
@@ -2717,5 +2741,173 @@ public class PopupValuesBlocks: NSStackView {
         header.widthAnchor.constraint(lessThanOrEqualTo: block.widthAnchor).isActive = true
         field.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
         return field
+    }
+}
+
+// The range control used by the Network popup's App usage section; previews use PreviewHistoryControl.
+public enum HistoryRange: Int, CaseIterable {
+    case live, hour, day, week, month, quarter
+    
+    public var title: String {
+        switch self {
+        case .live: return localizedString("Live")
+        case .hour: return "1h"
+        case .day: return "24h"
+        case .week: return "7d"
+        case .month: return "30d"
+        case .quarter: return "90d"
+        }
+    }
+    
+    public var duration: TimeInterval {
+        switch self {
+        case .live: return 0
+        case .hour: return 60*60
+        case .day: return 24*60*60
+        case .week: return 7*24*60*60
+        case .month: return 30*24*60*60
+        case .quarter: return 90*24*60*60
+        }
+    }
+    
+    // Size of one chart point; history older than one day is stored hourly.
+    public var interval: TimeInterval {
+        switch self {
+        case .live, .hour: return 60
+        case .day: return 5*60
+        case .week, .month: return 60*60
+        case .quarter: return 3*60*60
+        }
+    }
+    
+    public var legendFormat: String {
+        switch self {
+        case .live, .hour, .day: return "HH:mm"
+        case .week, .month, .quarter: return "dd/MM"
+        }
+    }
+}
+
+// Switches a live chart with a chart rendered from the persistent history.
+// Views linked to it follow its range, so several histories show the same period.
+public class HistoryRangeView: NSStackView {
+    public let control: NSSegmentedControl
+    public private(set) var range: HistoryRange = .live
+    
+    // Called with every bucket of the loaded period. When `liveDuration` is set, Live also loads that many
+    // seconds of stored history for it.
+    public var summary: ((_ range: HistoryRange, _ buckets: [HistoryBucket]) -> Void)? = nil
+    public var liveDuration: TimeInterval = 0
+    
+    private let key: String
+    private let live: NSView
+    private let history: NSView
+    private let render: (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void
+    private var request: Int = 0
+    private var timer: Timer?
+    private weak var leader: HistoryRangeView?
+    private var followers: [HistoryRangeView] = []
+    
+    public init(key: String, live: NSView, history: NSView, render: @escaping (_ range: HistoryRange, _ slots: [Date], _ buckets: [Date: HistoryBucket]) -> Void) {
+        self.key = key
+        self.live = live
+        self.history = history
+        self.render = render
+        self.control = NSSegmentedControl(labels: HistoryRange.allCases.map{ $0.title }, trackingMode: .selectOne, target: nil, action: nil)
+        
+        super.init(frame: .zero)
+        
+        self.orientation = .vertical
+        self.distribution = .fill
+        self.spacing = 0
+        
+        self.control.controlSize = .small
+        self.control.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        self.control.selectedSegment = HistoryRange.live.rawValue
+        self.control.target = self
+        self.control.action = #selector(self.select)
+        
+        self.history.isHidden = true
+        self.addArrangedSubview(self.live)
+        self.addArrangedSubview(self.history)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    // The linked view uses the range selected in this view and is refreshed with it.
+    public func link(_ view: HistoryRangeView) {
+        guard view !== self, !self.followers.contains(where: { $0 === view }) else { return }
+        view.leader = self
+        self.followers.append(view)
+        view.apply(self.range)
+    }
+    
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        self.timer?.invalidate()
+        self.timer = nil
+        guard self.window != nil else { return }
+        if let leader = self.leader {
+            self.apply(leader.range)
+            return
+        }
+        // History is persisted once a minute, keep the selected range up to date while visible.
+        self.timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self, self.window?.isVisible ?? false else { return }
+            self.reload()
+            self.followers.forEach{ $0.reload() }
+        }
+        let retention = DB.shared.historyRetention
+        for range in HistoryRange.allCases {
+            self.control.setEnabled(range.duration <= retention, forSegment: range.rawValue)
+        }
+        if self.range.duration > retention {
+            self.control.selectedSegment = HistoryRange.live.rawValue
+        }
+        self.select()
+    }
+    
+    @objc private func select() {
+        let range = HistoryRange(rawValue: self.control.selectedSegment) ?? .live
+        self.apply(range)
+        self.followers.forEach{ $0.apply(range) }
+    }
+    
+    private func apply(_ range: HistoryRange) {
+        self.range = range
+        self.control.selectedSegment = range.rawValue
+        self.live.isHidden = range != .live
+        self.history.isHidden = range == .live
+        self.reload()
+    }
+    
+    public func reload() {
+        let range = self.range
+        self.request += 1
+        let request = self.request
+        let now = Date()
+        
+        guard range != .live else {
+            guard let summary = self.summary, self.liveDuration > 0 else { return }
+            DB.shared.loadHistory(key: self.key, from: now.addingTimeInterval(-self.liveDuration), to: now) { [weak self] list in
+                guard let self, self.request == request else { return }
+                summary(range, list)
+            }
+            return
+        }
+        
+        let interval = range.interval
+        let start = Date(timeIntervalSince1970: (floor(now.timeIntervalSince1970 / interval) * interval) - range.duration + interval)
+        DB.shared.loadHistory(key: self.key, from: start, to: now, interval: interval) { [weak self] list in
+            guard let self, self.request == request else { return }
+            var buckets: [Date: HistoryBucket] = [:]
+            list.forEach{ buckets[$0.timestamp] = $0 }
+            let count = Int((range.duration / interval).rounded())
+            let slots = (0..<count).map{ start.addingTimeInterval(TimeInterval($0) * interval) }
+            self.render(range, slots, buckets)
+            self.summary?(range, list)
+        }
     }
 }
