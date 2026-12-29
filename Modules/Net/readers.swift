@@ -1148,7 +1148,9 @@ public class AppUsageReader: Reader<[Network_App]> {
         
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "while :; do /usr/bin/nettop \(AppUsageReader.nettopArguments) 2>/dev/null; sleep 10; done"]
+        // The loop ends once the app is no longer its parent, so a crashed or killed app leaves no orphan behind.
+        let parent = ProcessInfo.processInfo.processIdentifier
+        process.arguments = ["-c", "while [ \"$(/bin/ps -o ppid= -p $$)\" -eq \(parent) ]; do /usr/bin/nettop \(AppUsageReader.nettopArguments) 2>/dev/null; sleep 10; done"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
