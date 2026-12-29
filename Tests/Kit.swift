@@ -482,4 +482,47 @@ class KitTests: XCTestCase {
         XCTAssertEqual(traffic.duration, 120)
         XCTAssertEqual(traffic.rateDuration, 60)
     }
+    
+    // MARK: - Local-only enhancements (configurable retention, hourly rollup, long ranges)
+    // These pin the local additions so a future rebase that accidentally drops them fails fast.
+    
+    func testHistoryRange_includesLongRanges() throws {
+        let titles = HistoryRange.allCases.map { $0.title }
+        for expected in ["Live", "1h", "24h", "7d", "30d", "90d"] {
+            XCTAssertTrue(titles.contains(expected), "missing range \(expected)")
+        }
+        XCTAssertEqual(HistoryRange.quarter.duration, 90 * 24 * 60 * 60)
+        XCTAssertEqual(HistoryRange.quarter.interval, 3 * 60 * 60)
+        XCTAssertEqual(HistoryRange.month.duration, 30 * 24 * 60 * 60)
+        XCTAssertEqual(HistoryRange.week.interval, 60 * 60)
+    }
+    
+    func testHistoryRetention_isConfigurableWithFloor() throws {
+        let key = DB.historyRetentionKey
+        let original = Store.shared.int(key: key, defaultValue: DB.historyRetentionDefault)
+        defer {
+            Store.shared.set(key: key, value: original)
+        }
+        
+        XCTAssertEqual(key, "history_retention")
+        XCTAssertEqual(DB.historyRetentionDefault, 30)
+        
+        Store.shared.set(key: key, value: 90)
+        XCTAssertEqual(DB.shared.historyRetention, TimeInterval(90 * 24 * 60 * 60))
+        Store.shared.set(key: key, value: 0) // below the 1-day floor
+        XCTAssertEqual(DB.shared.historyRetention, TimeInterval(24 * 60 * 60))
+        Store.shared.set(key: key, value: DB.historyRetentionDefault)
+        XCTAssertEqual(DB.shared.historyRetention, TimeInterval(DB.historyRetentionDefault * 24 * 60 * 60))
+    }
+    
+    func testPreviewRanges_includeLongRanges() throws {
+        let keys = PreviewRanges.map { $0.key }
+        for expected in ["0", "1", "6", "12", "24", "168", "720", "2160"] {
+            XCTAssertTrue(keys.contains(expected), "missing preview range key \(expected)")
+        }
+        let values = PreviewRanges.map { $0.value }
+        for expected in ["Live", "1h", "6h", "12h", "24h", "7d", "30d", "90d"] {
+            XCTAssertTrue(values.contains(expected), "missing preview range label \(expected)")
+        }
+    }
 }
