@@ -260,6 +260,15 @@
 "Usage history" = "Riwayat penggunaan";
 "Details" = "Rincian";
 "Top processes" = "Proses teratas";
+"App usage" = "App usage";
+"Per-app usage" = "Per-app usage";
+"Reset app usage" = "Reset app usage";
+"Top lists" = "Top lists";
+"Hidden apps" = "Hidden apps";
+"Hide" = "Hide";
+"App usage history" = "App usage history";
+"Top apps" = "Top apps";
+"Click to copy" = "Click to copy";
 "Pictogram" = "Piktogram";
 "Module" = "Modul";
 "Widgets" = "Widget"; // translategemma:4b
@@ -591,7 +600,6 @@
 "7 days" = "7 days";
 "30 days" = "30 days";
 "90 days" = "90 days";
-"Live" = "Live";
 "hour" = "hour";
 "hours" = "hours";
 "min" = "min";
@@ -601,3 +609,4 @@
 "Last 10 minutes" = "Last 10 minutes";
 "No data" = "No data";
 "Recorded" = "Recorded %0 of %1";
+"Metered" = "Metered";
